@@ -47,6 +47,8 @@
 #  define SPARC_VOLATILE_GCC
 #endif
 
+enum { BITSTREAM_CACHE_BITS = 32 };
+
 /**
  * @brief This structure maintains the state of the bitstream writer
  *
@@ -54,7 +56,7 @@
  *	Always use the provided API functions to interact with the structure.
  */
 struct bitstream_writer {
-	uint64_t cache;       /**< Local bit cache  */
+	uint32_t cache;       /**< Local bit cache */
 	unsigned int bit_cap; /**< Bit capacity left in the cache */
 	uint8_t *start;       /**< Beginning of bitstream */
 	uint8_t *ptr;         /**< Current write position */
@@ -86,7 +88,7 @@ static __inline uint32_t bitstream_writer_init(struct bitstream_writer *bs, void
 		return bs->error = CMP_ERROR(DST_UNALIGNED);
 
 	bs->cache = 0;
-	bs->bit_cap = 64;
+	bs->bit_cap = BITSTREAM_CACHE_BITS;
 	bs->start = dst;
 	bs->ptr = dst;
 	bs->end = (uint8_t *)dst + size;
@@ -203,22 +205,26 @@ static __inline void bitstream_add_bits32(struct bitstream_writer *bs, uint32_t 
 		return;
 	}
 
+	/* This avoids a shift by 32 when the cache is empty. */
+	if (nb_bits == 0)
+		return;
+
 	/* Fast path: bits fit in current cache */
 	if (nb_bits < bs->bit_cap) {
-		bs->cache = (bs->cache << nb_bits) | value;
 		bs->bit_cap -= nb_bits;
+		bs->cache |= value << bs->bit_cap;
 		return;
 	}
 
-	/* Slow path: need to flush cache */
-	if (bs->end - bs->ptr >= 8) {
-		bs->cache <<= bs->bit_cap;
-		bs->cache |= value >> (nb_bits - bs->bit_cap);
-		put_be64_aligned(bs->ptr, bs->cache);
+	/* Slow path: complete and store the cache word, keep the bits that do not fit */
+	if (bs->end - bs->ptr >= (ptrdiff_t)sizeof(bs->cache)) {
+		unsigned int const over = nb_bits - bs->bit_cap;
 
-		bs->ptr += 8;
-		bs->cache = value;
-		bs->bit_cap += 64 - nb_bits;
+		put_be32_aligned(bs->ptr, bs->cache | (value >> over));
+		bs->ptr += sizeof(bs->cache);
+		bs->bit_cap = BITSTREAM_CACHE_BITS - over;
+		/* bit_cap may be 32 (nothing left over): shift in two steps to avoid UB */
+		bs->cache = (value << 1) << (bs->bit_cap - 1);
 	} else {
 		bs->error = CMP_ERROR(DST_TOO_SMALL);
 	}
@@ -243,7 +249,7 @@ static __inline void bitstream_add_bits32(struct bitstream_writer *bs, uint32_t 
 static __inline void bitstream_add_bytes(struct bitstream_writer *bs, const uint8_t *src8,
 					 uint32_t nb_bytes)
 {
-	uint32_t i, l8;
+	uint32_t i, bulk;
 	size_t remaining, cached_bytes;
 
 	if (cmp_is_error_int(bitstream_error(bs)))
@@ -260,21 +266,21 @@ static __inline void bitstream_add_bytes(struct bitstream_writer *bs, const uint
 	}
 
 	remaining = (size_t)(bs->end - bs->ptr);
-	cached_bytes =
-		sizeof(bs->cache) - (bs->bit_cap / 8); /* bit_cap is always a multiple of 8  */
+	/* bit_cap is always a multiple of 8 */
+	cached_bytes = sizeof(bs->cache) - (bs->bit_cap / 8);
 	if (cached_bytes > remaining || nb_bytes > remaining - cached_bytes) {
 		bs->error = CMP_ERROR(DST_TOO_SMALL);
 		return;
 	}
 
-	for (i = 0; i < nb_bytes && bs->bit_cap != 64; i++)
+	for (i = 0; i < nb_bytes && bs->bit_cap != BITSTREAM_CACHE_BITS; i++)
 		bitstream_add_bits32(bs, src8[i], 8);
 
-	/* Assume bitstream is flushed when bs->bit_cap == 64 is hit */
-	l8 = (nb_bytes - i) & ~7U;
-	memcpy(bs->ptr, &src8[i], l8);
-	i += l8;
-	bs->ptr += l8;
+	/* Copy full cache words only. Keep the cursor aligned for subsequent writes. */
+	bulk = (nb_bytes - i) & ~(uint32_t)(sizeof(bs->cache) - 1);
+	memcpy(bs->ptr, &src8[i], bulk);
+	i += bulk;
+	bs->ptr += bulk;
 
 	for (; i < nb_bytes; i++)
 		bitstream_add_bits32(bs, src8[i], 8);
@@ -304,7 +310,7 @@ static __inline void bitstream_add_be16_array(struct bitstream_writer *bs, const
 	if (cmp_is_error_int(bitstream_error(bs)))
 		return;
 
-	if (bs->bit_cap != 64) {
+	if (bs->bit_cap != BITSTREAM_CACHE_BITS) {
 		bs->error = CMP_ERROR(INT_BITSTREAM);
 		return;
 	}
@@ -447,7 +453,7 @@ static __inline void bitstream_add_be16_in_32_array(struct bitstream_writer *bs,
 	if (cmp_is_error_int(bitstream_error(bs)))
 		return;
 
-	if (bs->bit_cap != 64) {
+	if (bs->bit_cap != BITSTREAM_CACHE_BITS) {
 		bs->error = CMP_ERROR(INT_BITSTREAM);
 		return;
 	}
@@ -571,14 +577,14 @@ static __inline uint32_t bitstream_flush(struct bitstream_writer *bs)
 		return bitstream_error(bs);
 
 	cursor = bs->ptr;
-	bytes = div_round_up_u32(64 - bs->bit_cap, 8);
+	bytes = div_round_up_u32(BITSTREAM_CACHE_BITS - bs->bit_cap, 8);
 	if (bytes) {
-		uint64_t tmp = bs->cache << bs->bit_cap;
+		uint32_t tmp = bs->cache;
 
 		while (bytes--) {
 			if (cursor >= bs->end)
 				return bs->error = CMP_ERROR(DST_TOO_SMALL);
-			*cursor++ = (uint8_t)(tmp >> (64 - 8));
+			*cursor++ = (uint8_t)(tmp >> (BITSTREAM_CACHE_BITS - 8));
 			tmp <<= 8;
 		}
 	}
@@ -601,7 +607,8 @@ static __inline uint32_t bitstream_size(const struct bitstream_writer *bs)
 	if (cmp_is_error_int(bitstream_error(bs)))
 		return bitstream_error(bs);
 
-	return (uint32_t)(bs->ptr - bs->start) + div_round_up_u32(64 - (uint32_t)bs->bit_cap, 8);
+	return (uint32_t)(bs->ptr - bs->start) +
+	       div_round_up_u32(BITSTREAM_CACHE_BITS - bs->bit_cap, 8);
 }
 
 

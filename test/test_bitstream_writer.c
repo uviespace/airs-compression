@@ -357,13 +357,13 @@ void test_bitstream_add_bytes_detects_overflow(void)
 void test_bitstream_add_bytes_detects_overflow_with_cached_bytes(void)
 {
 	struct bitstream_writer bsw;
-	const uint8_t src[15] = { 0 };
+	const uint8_t src[11] = { 0 };
 	DST_ALIGNED_U8 buffer[15];
 
 	memset(buffer, 0xA5, sizeof(buffer));
 	TEST_ASSERT_CMP_SUCCESS(bitstream_writer_init(&bsw, buffer, sizeof(buffer)));
 
-	/* Leave 7 bytes in the cache and only 15 bytes in the destination. */
+	/* Leave 3 bytes in the cache and only 11 bytes in the destination. */
 	bitstream_add_bits32(&bsw, 0, 32);
 	bitstream_add_bits32(&bsw, 0, 24);
 	bitstream_add_bytes(&bsw, src, sizeof(src));
@@ -380,7 +380,7 @@ void test_bitstream_add_bytes_detects_cached_bytes_exceeding_output_capacity(voi
 
 	TEST_ASSERT_CMP_SUCCESS(bitstream_writer_init(&bsw, buffer, sizeof(buffer)));
 
-	/* Leave 7 bytes in the cache with only 4 bytes in the destination. */
+	/* Leave 3 bytes in the cache and no byte in the destination. */
 	bitstream_add_bits32(&bsw, 0, 32);
 	bitstream_add_bits32(&bsw, 0, 24);
 	/* The capacity check must return before iterating over the input. */
