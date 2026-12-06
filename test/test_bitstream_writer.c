@@ -388,3 +388,24 @@ void test_bitstream_add_bytes_detects_cached_bytes_exceeding_output_capacity(voi
 
 	TEST_ASSERT_EQUAL_CMP_ERROR(CMP_ERR_DST_TOO_SMALL, bitstream_error(&bsw));
 }
+
+
+void test_bitstream_can_add_unchecked_counts_full_words(void)
+{
+	DST_ALIGNED_U8 buffer[12];
+	struct bitstream_writer bsw;
+
+	TEST_ASSERT_CMP_SUCCESS(bitstream_writer_init(&bsw, buffer, sizeof(buffer)));
+	TEST_ASSERT_TRUE(bitstream_can_add_unchecked(&bsw, 96));
+	TEST_ASSERT_FALSE(bitstream_can_add_unchecked(&bsw, 97));
+
+	/* Pending bits do not matter: 31 + 65 bits complete only three words. */
+	bitstream_add_bits32(&bsw, 0, 31);
+	TEST_ASSERT_TRUE(bitstream_can_add_unchecked(&bsw, 65));
+	TEST_ASSERT_FALSE(bitstream_can_add_unchecked(&bsw, 97));
+
+	/* A word-aligned remainder: 8 bytes left after one word */
+	bitstream_add_bits32(&bsw, 0, 1);
+	TEST_ASSERT_TRUE(bitstream_can_add_unchecked(&bsw, 64));
+	TEST_ASSERT_FALSE(bitstream_can_add_unchecked(&bsw, 65));
+}

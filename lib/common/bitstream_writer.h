@@ -175,6 +175,41 @@ static __inline uint32_t bitstream_error(const struct bitstream_writer *bs)
 
 
 /**
+ * @brief Adds up to 32 bits to the bitstream without any check
+ *
+ * The caller must first check with bitstream_can_add_unchecked() that there
+ * is room for the bits. One check can cover several calls.
+ *
+ * @param bs		pointer to an initialised bitstream_writer structure
+ * @param value		bits to add; all bits above nb_bits must be zero
+ * @param nb_bits	number of bits to add; must be 1 to 32
+ */
+
+static __inline void bitstream_add_bits32_unchecked(struct bitstream_writer *bs, uint32_t value,
+						    unsigned int nb_bits)
+{
+	unsigned int over;
+	uint32_t word;
+
+	/* Fast path: bits fit in current cache */
+	if (nb_bits < bs->bit_cap) {
+		bs->bit_cap -= nb_bits;
+		bs->cache |= value << bs->bit_cap;
+		return;
+	}
+
+	/* Slow path: complete and store the cache word, keep the bits that do not fit */
+	over = nb_bits - bs->bit_cap;
+	word = bs->cache | (value >> over);
+	put_be32_aligned(bs->ptr, word);
+	bs->ptr += sizeof(bs->cache);
+	bs->bit_cap = BITSTREAM_CACHE_BITS - over;
+	/* bit_cap may be 32 (nothing left over): shift in two steps to avoid UB */
+	bs->cache = (value << 1) << (bs->bit_cap - 1);
+}
+
+
+/**
  * @brief Adds up to 32 bits to the bitstream
  *
  * @note This function writes bits into an internal cache, which is only flushed to
@@ -187,7 +222,7 @@ static __inline uint32_t bitstream_error(const struct bitstream_writer *bs)
  *
  * @param bs		pointer to an initialised bitstream_writer structure
  * @param value		bits to write to the bitstream; must be "clean", meaning
- *			all high bits above nbBits are 0
+ *			all high bits above nb_bits are 0
  * @param nb_bits	number of bits to write from value; must be <= 32
  */
 
@@ -210,25 +245,41 @@ static __inline void bitstream_add_bits32(struct bitstream_writer *bs, uint32_t 
 	if (nb_bits == 0)
 		return;
 
-	/* Fast path: bits fit in current cache */
-	if (nb_bits < bs->bit_cap) {
-		bs->bit_cap -= nb_bits;
-		bs->cache |= value << bs->bit_cap;
+	/* Do we need to store the cache AND have enough room for it? */
+	if (nb_bits >= bs->bit_cap && bs->end - bs->ptr < (ptrdiff_t)sizeof(bs->cache)) {
+		bs->error = CMP_ERROR(DST_TOO_SMALL);
 		return;
 	}
 
-	/* Slow path: complete and store the cache word, keep the bits that do not fit */
-	if (bs->end - bs->ptr >= (ptrdiff_t)sizeof(bs->cache)) {
-		unsigned int const over = nb_bits - bs->bit_cap;
+	bitstream_add_bits32_unchecked(bs, value, nb_bits);
+}
 
-		put_be32_aligned(bs->ptr, bs->cache | (value >> over));
-		bs->ptr += sizeof(bs->cache);
-		bs->bit_cap = BITSTREAM_CACHE_BITS - over;
-		/* bit_cap may be 32 (nothing left over): shift in two steps to avoid UB */
-		bs->cache = (value << 1) << (bs->bit_cap - 1);
-	} else {
-		bs->error = CMP_ERROR(DST_TOO_SMALL);
-	}
+
+/**
+ * @brief Checks that up to max_bits bits can be added without checks
+ *
+ * After a successful check, the bits can be added with
+ * bitstream_add_bits32_unchecked(). For speed, the check does not look at
+ * the pending bits and may refuse bits that would still fit.
+ *
+ * @param bs		pointer to an initialised bitstream_writer structure
+ * @param max_bits	upper bound of the bits to add
+ *
+ * @returns non-zero if the bits fit and no error is pending
+ */
+
+static __inline int bitstream_can_add_unchecked(const struct bitstream_writer *bs,
+						uint32_t max_bits)
+{
+	/* Bytes needed, assuming the cache is filled up with 31 bits. */
+	size_t const needed_bytes =
+		div_round_up_u32(max_bits, BITSTREAM_CACHE_BITS) * sizeof(bs->cache);
+	size_t const free_bytes = (size_t)(bs->end - bs->ptr);
+
+	if (cmp_is_error_int(bs->error))
+		return 0;
+
+	return free_bytes >= needed_bytes;
 }
 
 
