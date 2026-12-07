@@ -19,8 +19,8 @@
 #include "../common/golomb.h"
 
 enum {
-	CMP_MAX_BITS_ZERO_ESCAPE = 31 - __builtin_clz((uint32_t)CMP_MAX_GOLOMB_PAR) + 1 +
-		CMP_NUM_BITS_PER_SAMPLE,
+	CMP_MAX_BITS_ZERO_ESCAPE =
+		31 - __builtin_clz((uint32_t)CMP_MAX_GOLOMB_PAR) + 1 + CMP_NUM_BITS_PER_SAMPLE,
 	/* In the worst case, each sample is encoded as an escape (max codeword + raw sample bits) */
 	CMP_MAX_BITS_MULTI_ESCAPE = CMP_GOLOMB_MAX_CODEWORD_BITS + CMP_NUM_BITS_PER_SAMPLE,
 	CMP_MAX_BITS_PER_SAMPLE = CMP_MAX(CMP_MAX_BITS_ZERO_ESCAPE, CMP_MAX_BITS_MULTI_ESCAPE)
@@ -132,43 +132,45 @@ static uint32_t map_to_unsigned(int32_t value, unsigned int n_bits)
 /**
  * @brief Forms a codeword according to the Golomb code
  *
+ * @param enc		initialised Golomb encoder
  * @param value		value to be encoded, must be smaller than
  *			golomb_upper_bound()
- * @param g_par		Golomb parameter (have to be bigger than 0)
- * @param g_par_log2	is ilog2(g_par) calculate outside function for better
- *			performance
- * @param bs		pointer to a bitstream writer; must be initialised by
- *			the caller
+ * @param cw		pointer where the codeword is stored
  *
- * @warning There is no check of the validity of the input parameters!
+ * @returns the length of the codeword in bits
  */
 
-static void golomb_encode(uint32_t value, uint32_t g_par, uint32_t g_par_log2,
-			  struct bitstream_writer *bs)
+static __inline unsigned int golomb_codeword(const struct cmp_encoder *enc, uint32_t value,
+					     uint32_t *cw)
 {
-	uint32_t const cutoff = (2U << g_par_log2) - g_par; /* members in group 0 */
+	uint32_t const cutoff = (2U << enc->g_par_log2) - enc->g_par; /* members in group 0 */
 
 	if (value < cutoff) { /* group 0 */
-		bitstream_add_bits32(bs, value, g_par_log2 + 1);
+		*cw = value;
+		return enc->g_par_log2 + 1;
 	} else { /* other groups */
 		uint32_t const reg_mask = bitsizeof(value) - 1;
-		uint32_t const group_num = (value - cutoff) / g_par;
-		uint32_t const remainder = value - cutoff - (group_num * g_par);
+		uint32_t const group_num = (value - cutoff) / enc->g_par;
+		uint32_t const remainder = value - cutoff - (group_num * enc->g_par);
 		uint32_t const unary_code = (1U << (group_num & reg_mask)) - 1;
 		uint32_t const base_codeword = cutoff << 1;
-		uint32_t len = g_par_log2 + 1;
+		uint32_t len = enc->g_par_log2 + 1;
 		uint32_t codeword = unary_code << ((len + 1) & reg_mask);
 
 		codeword += base_codeword + remainder;
 		len += 1 + group_num; /* length of the codeword */
 
-		bitstream_add_bits32(bs, codeword, len);
+		*cw = codeword;
+		return len;
 	}
 }
 
 
 void cmp_encoder_encode(const struct cmp_encoder *enc, int16_t value, struct bitstream_writer *bs)
 {
+	unsigned int cw_len;
+	uint32_t cw;
+
 	switch (enc->encoder_type) {
 	case CMP_ENCODER_UNCOMPRESSED:
 		bitstream_add_bits32(bs, (uint16_t)value, enc->n_bits);
@@ -179,7 +181,8 @@ void cmp_encoder_encode(const struct cmp_encoder *enc, int16_t value, struct bit
 
 		if (mapped < enc->outlier) {
 			/* add 1 for non-outlier values to make space for 0 as escape symbol */
-			golomb_encode((uint32_t)mapped + 1, enc->g_par, enc->g_par_log2, bs);
+			cw_len = golomb_codeword(enc, (uint32_t)mapped + 1, &cw);
+			bitstream_add_bits32(bs, cw, cw_len);
 		} else {
 			/* A Golomb codeword of 0 indicates raw (unencoded) mapped data follows.
 			 * Combine Golomb(0) and raw data into a single write for efficiency.
@@ -197,7 +200,8 @@ void cmp_encoder_encode(const struct cmp_encoder *enc, int16_t value, struct bit
 		uint16_t const mapped = (uint16_t)map_to_unsigned(value, enc->n_bits);
 
 		if (mapped < enc->outlier) {
-			golomb_encode(mapped, enc->g_par, enc->g_par_log2, bs);
+			cw_len = golomb_codeword(enc, mapped, &cw);
+			bitstream_add_bits32(bs, cw, cw_len);
 		} else {
 			/*
 			 * Multi-escape:
@@ -212,7 +216,8 @@ void cmp_encoder_encode(const struct cmp_encoder *enc, int16_t value, struct bit
 			uint32_t const diff = mapped - enc->outlier;
 			unsigned int const level = diff < 4 ? 0 : ilog2(diff) / 2;
 
-			golomb_encode(enc->outlier + level, enc->g_par, enc->g_par_log2, bs);
+			cw_len = golomb_codeword(enc, enc->outlier + level, &cw);
+			bitstream_add_bits32(bs, cw, cw_len);
 			bitstream_add_bits32(bs, diff, (level + 1) * 2);
 		}
 		break;

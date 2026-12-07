@@ -101,7 +101,7 @@ static __inline uint32_t golomb_upper_bound(uint32_t g_par, enum cmp_encoder_typ
  *
  * @returns the highest optimal outlier value for a given Golomb parameter, when
  *	the zero escape mechanism is used or 0 on fail
- * @warning Value might be too high to encode with golomb_encode().
+ * @warning Value might be too high to encode with golomb_codeword().
  *
  * @details We are looking for the smallest v such that:
  *   len_escape < len_golomb(v+1)  (1)  // v+1 so zero can be used as escape symbol
