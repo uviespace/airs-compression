@@ -177,7 +177,7 @@ void test_bitstream_write_16in32_array_than_bits(void)
 }
 
 
-void test_bitstream_write_16in32_array_requires_64bit_boundary(void)
+void test_bitstream_write_16in32_array_requires_32bit_boundary(void)
 {
 	struct bitstream_writer bsw;
 	DST_ALIGNED_U8 buffer[16] = { 0 };

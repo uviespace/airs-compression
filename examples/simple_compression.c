@@ -171,7 +171,8 @@ static int simple_compression(void)
 
 	/*
 	 * Allocate destination buffer for the compressed output
-	 * NOTE: The destination buffer (dst) must be 8-byte aligned.
+	 * NOTE: The destination buffer (dst) must be CMP_DST_ALIGNMENT-byte aligned.
+	 * malloc() returns suitably aligned memory.
 	 */
 
 	dst = malloc(dst_capacity);

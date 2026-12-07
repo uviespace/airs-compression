@@ -439,15 +439,44 @@ void test_compression_detects_unaligned_dst(const struct t_fixture *fix)
 	struct test_src src =
 		make_test_src(a, fix->dtype, dummy_samples, ARRAY_SIZE(dummy_samples));
 	struct cmp_context ctx_uncompressed = create_uncompressed_context();
-	uint32_t const dst_cap = (uint32_t)CMP_UNCOMPRESSED_BOUND(src.packed_size) + 4;
+	uint32_t const dst_cap = (uint32_t)CMP_UNCOMPRESSED_BOUND(src.packed_size) + 2;
 	uint8_t *dst = arena_alloc(a, (ptrdiff_t)dst_cap, 1, CMP_DST_ALIGNMENT);
-	uint8_t *dst_wrong_aligned = dst + 4;
-	uint32_t dst_wrong_aligned_size = dst_cap - 4;
+	uint8_t *dst_wrong_aligned = dst + 2;
+	uint32_t dst_wrong_aligned_size = dst_cap - 2;
 
 	uint32_t const cmp_size = fix->compress(&ctx_uncompressed, dst_wrong_aligned,
 						dst_wrong_aligned_size, src.data, src.size);
 
 	TEST_ASSERT_EQUAL_CMP_ERROR(CMP_ERR_DST_UNALIGNED, cmp_size);
+}
+
+
+TEST_MATRIX([&t_fix_u16, &t_fix_i16, &t_fix_i16_in_i32, &t_fix_raw12])
+void test_compression_to_4_byte_aligned_dst(const struct t_fixture *fix)
+{
+	/*
+	 * Enough samples for the 64-bit stores after the first word. The -2 checks
+	 * that the sign of the second sample does not spill into the first one.
+	 */
+	static const int32_t samples[37] = { 1,  -2, 3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13,
+					     14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
+					     27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37 };
+	struct arena *a = clear_test_arena();
+	struct test_src src = make_test_src(a, fix->dtype, samples, ARRAY_SIZE(samples));
+	uint32_t const dst_cap = (uint32_t)CMP_UNCOMPRESSED_BOUND(src.packed_size);
+	uint8_t *dst8 = arena_alloc(a, (ptrdiff_t)dst_cap, 1, 8);
+	/* 4-byte but not 8-byte aligned */
+	uint8_t *dst4 = (uint8_t *)arena_alloc(a, (ptrdiff_t)dst_cap + 4, 1, 8) + 4;
+	struct cmp_context ctx = create_uncompressed_context();
+	uint32_t size8, size4;
+
+	size8 = fix->compress(&ctx, dst8, dst_cap, src.data, src.size);
+	size4 = fix->compress(&ctx, dst4, dst_cap, src.data, src.size);
+
+	TEST_ASSERT_CMP_SUCCESS(size8);
+	TEST_ASSERT_EQUAL_UINT32(size8, size4);
+	TEST_ASSERT_EQUAL_HEX8_ARRAY(cmp_hdr_get_cmp_data(dst8), cmp_hdr_get_cmp_data(dst4),
+				     size8 - CMP_HDR_SIZE);
 }
 
 

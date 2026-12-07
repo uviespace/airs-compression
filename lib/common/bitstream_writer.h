@@ -69,7 +69,8 @@ struct bitstream_writer {
  * @brief Initialise a bitstream writer
  *
  * @param bs	pointer to an already allocated bitstream_writer structure
- * @param dst	start address of the bitstream buffer; has to be 8-byte aligned
+ * @param dst	start address of the bitstream buffer; has to be
+ *		CMP_DST_ALIGNMENT-byte aligned
  * @param size	capacity of the bitstream buffer in bytes
  *
  * @returns an error code, which can be checked using cmp_is_error()
@@ -290,8 +291,8 @@ static __inline void bitstream_add_bytes(struct bitstream_writer *bs, const uint
 /**
  * @brief Write an array of 16-bit values as big-endian to the bitstream
  *
- * @note This function only works after previous bit writes ended on a 64-bit
- *	 boundary; call bitstream_flush() first if needed
+ * @note The cache must be empty: all earlier writes must add up to a multiple
+ *	 of 32 bits.
  * @note This function uses sticky error handling. Once an error occurs, subsequent
  *	 calls are ignored. Possible error conditions can be tested with
  *	 bitstream_error() or bitstream_flush().
@@ -328,6 +329,15 @@ static __inline void bitstream_add_be16_array(struct bitstream_writer *bs, const
 	if (nb_samples > (size_t)(bs->end - bs->ptr) / sizeof(int16_t)) {
 		bs->error = CMP_ERROR(DST_TOO_SMALL);
 		return;
+	}
+
+	/* The 64-bit stores below need an 8-byte aligned cursor. */
+	if (!is_aligned(bs->ptr, sizeof(uint64_t)) && nb_samples >= 2) {
+		uint32_t const word = (uint32_t)(uint16_t)src16[0] << 16 | (uint16_t)src16[1];
+
+		bitstream_add_bits32(bs, word, 32);
+		src16 += 2;
+		nb_samples -= 2;
 	}
 
 	/*
@@ -432,8 +442,8 @@ static __inline void bitstream_add_be16_array(struct bitstream_writer *bs, const
  * Extracts the lower 16 bits from each 32-bit value and writes them in big-endian
  * byte order
  *
- * @note This function only works after previous bit writes ended on a 64-bit
- *	 boundary; call bitstream_flush() first if needed
+ * @note The cache must be empty: all earlier writes must add up to a multiple
+ *	 of 32 bits.
  * @note This function uses sticky error handling. Once an error occurs, subsequent
  *	 calls are ignored. Possible error conditions can be tested with
  *	 bitstream_error() or bitstream_flush().
@@ -471,6 +481,16 @@ static __inline void bitstream_add_be16_in_32_array(struct bitstream_writer *bs,
 	if (nb_samples > (size_t)(bs->end - bs->ptr) / sizeof(int16_t)) {
 		bs->error = CMP_ERROR(DST_TOO_SMALL);
 		return;
+	}
+
+	/* The 64-bit stores below need an 8-byte aligned cursor. */
+	if (!is_aligned(bs->ptr, sizeof(uint64_t)) && nb_samples >= 2) {
+		uint32_t const word = (uint32_t)(uint16_t)src16_in_32[0] << 16 |
+				      (uint16_t)src16_in_32[1];
+
+		bitstream_add_bits32(bs, word, 32);
+		src16_in_32 += 2;
+		nb_samples -= 2;
 	}
 
 	/*

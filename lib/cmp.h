@@ -256,7 +256,7 @@ uint32_t cmp_initialise(struct cmp_context *ctx, const struct cmp_params *params
  */
 
 /** Required alignment for compression destination buffers */
-#define CMP_DST_ALIGNMENT sizeof(uint64_t)
+#define CMP_DST_ALIGNMENT sizeof(uint32_t)
 
 
 /**
