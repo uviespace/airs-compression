@@ -740,6 +740,47 @@ void test_secondary_compression_fallback_for_incompressible_data(const struct t_
 
 
 TEST_MATRIX([&t_fix_u16, &t_fix_i16, &t_fix_i16_in_i32, &t_fix_raw12])
+void test_failed_model_compression_starts_new_sequence(const struct t_fixture *fix)
+{
+	static const int32_t samples[] = { 0, 0, 0, 0 };
+	struct arena *a = clear_test_arena();
+	struct test_src src = make_test_src(a, fix->dtype, samples, ARRAY_SIZE(samples));
+	uint32_t const dst_cap = (uint32_t)CMP_UNCOMPRESSED_BOUND(src.packed_size);
+	uint32_t const truncated_dst_cap = CMP_HDR_SIZE + 4;
+	uint8_t *dst = arena_alloc(a, (ptrdiff_t)dst_cap, 1, CMP_DST_ALIGNMENT);
+	uint16_t work_buf[ARRAY_SIZE(samples)];
+	struct cmp_context ctx;
+	struct cmp_hdr primary_hdr, hdr;
+	struct cmp_hdr expected_hdr = { 0 };
+	uint32_t dst_size;
+	struct cmp_params params = { 0 };
+
+	params.secondary_iterations = 3;
+	params.secondary_preprocessing = CMP_PREPROCESS_MODEL;
+	params.uncompressed_fallback_enabled = 0;
+	TEST_ASSERT_CMP_SUCCESS(cmp_initialise(&ctx, &params, work_buf, sizeof(work_buf)));
+	dst_size = fix->compress(&ctx, dst, dst_cap, src.data, src.size);
+	TEST_ASSERT_CMP_SUCCESS(dst_size);
+	TEST_ASSERT_CMP_SUCCESS(cmp_hdr_deserialize(dst, dst_size, &primary_hdr));
+	dst_size = fix->compress(&ctx, dst, truncated_dst_cap, src.data, src.size);
+	TEST_ASSERT_EQUAL_CMP_ERROR(CMP_ERR_DST_TOO_SMALL, dst_size);
+
+	dst_size = fix->compress(&ctx, dst, dst_cap, src.data, src.size);
+
+	TEST_ASSERT_CMP_SUCCESS(dst_size);
+	TEST_ASSERT_EQUAL(CMP_UNCOMPRESSED_BOUND(src.packed_size), dst_size);
+	TEST_ASSERT_EACH_EQUAL_HEX8(0, cmp_hdr_get_cmp_data(dst), src.packed_size);
+	expected_hdr.compressed_size = dst_size;
+	expected_hdr.original_size = src.packed_size;
+	expected_hdr.original_dtype = fix->dtype;
+	expected_hdr.preprocess_param = params.secondary_iterations;
+	TEST_ASSERT_CMP_HDR(dst, dst_size, expected_hdr);
+	TEST_ASSERT_CMP_SUCCESS(cmp_hdr_deserialize(dst, dst_size, &hdr));
+	TEST_ASSERT_NOT_EQUAL_HEX32(primary_hdr.identifier, hdr.identifier);
+}
+
+
+TEST_MATRIX([&t_fix_u16, &t_fix_i16, &t_fix_i16_in_i32, &t_fix_raw12])
 void test_primary_compression_is_used_for_compressible_data(const struct t_fixture *fix)
 {
 	static const int32_t samples[] = { 0, 0, 0, 0 };

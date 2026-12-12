@@ -263,6 +263,8 @@ uint32_t cmp_initialise(struct cmp_context *ctx, const struct cmp_params *params
  * @brief Compresses a signed 16-bit data buffer
  *
  * You can use this function repeatedly to compress more data of the same size.
+ * If compression fails, the context is reset. The next compression starts a
+ * new sequence with the primary settings.
  *
  * @param ctx		pointer to a compression context; must have been
  *			initialised once with cmp_initialise()

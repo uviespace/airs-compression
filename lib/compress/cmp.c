@@ -361,34 +361,35 @@ static uint32_t compress_engine(struct cmp_context *ctx, void *dst, uint32_t dst
 }
 
 
-/* Implements uncompressed fallback. */
-static uint32_t cmp_compress_generic(struct cmp_context *ctx, void *dst, uint32_t dst_capacity,
-				     const struct sample_desc *src_desc)
+/* Compress the source, falling back to uncompressed output if enabled. */
+static uint32_t compress_with_fallback(struct cmp_context *ctx, void *dst, uint32_t dst_capacity,
+				       const void *src, uint32_t src_size, enum cmp_type src_type)
 {
-	uint32_t uncompressed_size = CMP_HDR_SIZE + get_packed_size(src_desc);
+	struct sample_desc src_desc;
 	enum cmp_preprocessing saved_preprocessing;
 	enum cmp_encoder_type saved_encoder_type;
+	uint32_t uncompressed_size;
 	uint32_t ret;
 
-	if (ctx == NULL)
-		return CMP_ERROR(GENERIC);
-
-	if (ctx->magic != CMP_MAGIC)
-		return CMP_ERROR(CONTEXT_INVALID);
+	ret = sample_read_src_init(&src_desc, src, src_size, src_type);
+	if (cmp_is_error_int(ret))
+		return ret;
 
 	if (cmp_is_error_int(dst_capacity))
 		return CMP_ERROR(GENERIC);
 
+	uncompressed_size = CMP_HDR_SIZE + get_packed_size(&src_desc);
+
 	/* Skip fallback if disabled or output buffer too small for uncompressed */
 	if (!ctx->params.uncompressed_fallback_enabled || dst_capacity < uncompressed_size)
-		return compress_engine(ctx, dst, dst_capacity, src_desc);
+		return compress_engine(ctx, dst, dst_capacity, &src_desc);
 
 	/*
 	 * Try compression with restricted buffer size. If data doesn't compress
 	 * well enough to fit in uncompressed_size bytes, we'll get a buffer
 	 * overflow error and fall back to uncompressed storage.
 	 */
-	ret = compress_engine(ctx, dst, uncompressed_size, src_desc);
+	ret = compress_engine(ctx, dst, uncompressed_size, &src_desc);
 	if (cmp_get_error_code(ret) != CMP_ERR_DST_TOO_SMALL)
 		return ret;
 
@@ -405,7 +406,7 @@ static uint32_t cmp_compress_generic(struct cmp_context *ctx, void *dst, uint32_
 	ctx->params.primary_preprocessing = CMP_PREPROCESS_NONE;
 	ctx->params.primary_encoder_type = CMP_ENCODER_UNCOMPRESSED;
 
-	ret = compress_engine(ctx, dst, uncompressed_size, src_desc);
+	ret = compress_engine(ctx, dst, uncompressed_size, &src_desc);
 
 	ctx->params.primary_preprocessing = saved_preprocessing;
 	ctx->params.primary_encoder_type = saved_encoder_type;
@@ -413,59 +414,51 @@ static uint32_t cmp_compress_generic(struct cmp_context *ctx, void *dst, uint32_
 }
 
 
+static uint32_t cmp_compress_generic(struct cmp_context *ctx, void *dst, uint32_t dst_capacity,
+				     const void *src, uint32_t src_size, enum cmp_type src_type)
+{
+	uint32_t ret;
+
+	if (ctx == NULL)
+		return CMP_ERROR(GENERIC);
+
+	if (ctx->magic != CMP_MAGIC)
+		return CMP_ERROR(CONTEXT_INVALID);
+
+	ret = compress_with_fallback(ctx, dst, dst_capacity, src, src_size, src_type);
+	/* A failed attempt may have partially updated the model. */
+	if (cmp_is_error_int(ret))
+		(void)cmp_reset(ctx);
+
+	return ret;
+}
+
+
 uint32_t cmp_compress_u16(struct cmp_context *ctx, void *dst, uint32_t dst_capacity,
 			  const uint16_t *src, uint32_t src_size)
 {
-	uint32_t error;
-	struct sample_desc src_desc;
-
-	error = sample_read_src_init(&src_desc, src, src_size, CMP_U16);
-	if (cmp_is_error(error))
-		return error;
-
-	return cmp_compress_generic(ctx, dst, dst_capacity, &src_desc);
+	return cmp_compress_generic(ctx, dst, dst_capacity, src, src_size, CMP_U16);
 }
 
 
 uint32_t cmp_compress_i16(struct cmp_context *ctx, void *dst, uint32_t dst_capacity,
 			  const int16_t *src, uint32_t src_size)
 {
-	uint32_t error;
-	struct sample_desc src_desc;
-
-	error = sample_read_src_init(&src_desc, src, src_size, CMP_I16);
-	if (cmp_is_error(error))
-		return error;
-
-	return cmp_compress_generic(ctx, dst, dst_capacity, &src_desc);
+	return cmp_compress_generic(ctx, dst, dst_capacity, src, src_size, CMP_I16);
 }
 
 
 uint32_t cmp_compress_i16_in_i32(struct cmp_context *ctx, void *dst, uint32_t dst_capacity,
 				 const int32_t *src, uint32_t src_size)
 {
-	uint32_t error;
-	struct sample_desc src_desc;
-
-	error = sample_read_src_init(&src_desc, src, src_size, CMP_I16_IN_I32);
-	if (cmp_is_error(error))
-		return error;
-
-	return cmp_compress_generic(ctx, dst, dst_capacity, &src_desc);
+	return cmp_compress_generic(ctx, dst, dst_capacity, src, src_size, CMP_I16_IN_I32);
 }
 
 
 uint32_t cmp_compress_raw12(struct cmp_context *ctx, void *dst, uint32_t dst_capacity,
 			    const uint8_t *src, uint32_t src_size)
 {
-	uint32_t error;
-	struct sample_desc src_desc;
-
-	error = sample_read_src_init(&src_desc, src, src_size, CMP_RAW12);
-	if (cmp_is_error(error))
-		return error;
-
-	return cmp_compress_generic(ctx, dst, dst_capacity, &src_desc);
+	return cmp_compress_generic(ctx, dst, dst_capacity, src, src_size, CMP_RAW12);
 }
 
 

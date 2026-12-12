@@ -146,7 +146,8 @@ All compression passes in a sequence use the same identifier. The sequence
 number starts at zero and increments for each secondary pass. After the
 configured number of secondary passes, the next compression pass starts a new
 sequence and uses the primary configuration. `cmp_reset()` also starts a new
-sequence.
+sequence. A failed compression pass resets the context, so the next pass also
+starts a new sequence.
 
 Only [MODEL preprocessing](@ref design_preprocessing_model) depends on preceding
 compression-pass data. Other secondary configurations follow the same schedule
