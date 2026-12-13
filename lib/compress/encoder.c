@@ -40,7 +40,7 @@ struct cmp_encoder {
 	enum cmp_preprocessing preprocessing; /* Preprocessing method */
 	uint32_t recip;                       /* Multiplier used instead of dividing by g_par */
 	uint32_t pair_limit;                  /* Smaller values have codewords of <= 16 bits */
-	uint32_t model_rate;                  /* Model adaptation rate (MODEL) */
+	uint32_t sample_weight;               /* CMP_MAX_MODEL_RATE - model_rate (MODEL) */
 };
 
 
@@ -73,7 +73,7 @@ static uint32_t cmp_encoder_init(struct cmp_encoder *enc, struct cmp_setup *s, e
 	enc->encoder_type = s->encoder_type;
 	enc->n_bits = encoder_value_bits(s, dtype);
 	enc->preprocessing = s->preprocessing;
-	enc->model_rate = s->model_rate;
+	enc->sample_weight = CMP_MAX_MODEL_RATE - s->model_rate;
 
 	switch (enc->encoder_type) {
 	case CMP_ENCODER_UNCOMPRESSED:
@@ -346,12 +346,10 @@ static ALWAYS_INLINE uint32_t encode_pairs_loop(enum cmp_encoder_type encoder_ty
 			case CMP_PREPROCESS_MODEL:
 				x = a - model[0];
 				y = b - model[1];
-				model[0] = (uint16_t)update_model((int16_t)a, (int16_t)model[0],
-								  (int)enc->model_rate,
-								  values->dtype);
-				model[1] = (uint16_t)update_model((int16_t)b, (int16_t)model[1],
-								  (int)enc->model_rate,
-								  values->dtype);
+				model[0] = update_model((uint16_t)a, model[0], enc->sample_weight,
+							values->dtype);
+				model[1] = update_model((uint16_t)b, model[1], enc->sample_weight,
+							values->dtype);
 				model += 2;
 				break;
 			case CMP_PREPROCESS_NONE:
@@ -471,8 +469,8 @@ static void encode_singles(const struct cmp_encoder *enc, const struct sample_de
 			break;
 
 		if (enc->preprocessing == CMP_PREPROCESS_MODEL)
-			model[i] = (uint16_t)update_model((int16_t)sample, (int16_t)model[i],
-							  (int)enc->model_rate, values->dtype);
+			model[i] = update_model((uint16_t)sample, model[i], enc->sample_weight,
+						values->dtype);
 
 		previous = sample;
 	}

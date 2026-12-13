@@ -107,28 +107,47 @@ static __inline enum cmp_type get_state_sample_type(enum cmp_type state_type)
 }
 
 
-static __inline int16_t update_model_16(int32_t data, int32_t model, int model_rate)
-{
-#define MODEL_SHIFT_BITS 4
-	compile_time_assert(CMP_MAX_MODEL_RATE == 1 << MODEL_SHIFT_BITS,
-			    _CMP_MAX_MODEL_RATE_MODEL_SHIFT_BITS_mismatch);
-	return (int16_t)((model * model_rate + data * (CMP_MAX_MODEL_RATE - model_rate)) >>
-			 MODEL_SHIFT_BITS);
-}
+/**
+ * @brief Calculate updated model
+ *
+ * @param sample	sample (16-bit pattern of signed or unsigned samples)
+ * @param model		model value (16-bit pattern)
+ * @param sample_weight	CMP_MAX_MODEL_RATE - model_rate, the weight of the
+ *			sample in sixteenths
+ * @param dtype		type of the samples
+ *
+ * @returns the updated model value
+ */
 
-
-static __inline int16_t update_model(int16_t data, int16_t model, int model_rate,
-				     enum cmp_type dtype)
+static __inline uint16_t update_model(uint16_t sample, uint16_t model, uint32_t sample_weight,
+				      enum cmp_type dtype)
 {
-	switch (dtype) {
-	case CMP_I16:
-	case CMP_I16_IN_I32:
-		return update_model_16(data, model, model_rate);
-	case CMP_U16:
-	case CMP_RAW12:
-	default:
-		return update_model_16((uint16_t)data, (uint16_t)model, model_rate);
-	}
+	enum { MODEL_SHIFT_BITS = 4 };
+	compile_time_assert(CMP_MAX_MODEL_RATE == 1 << MODEL_SHIFT_BITS, model_rate_shift_mismatch);
+	compile_time_assert((-1 >> 1) == -1, arithmetic_shift_needed);
+	uint32_t sign_bit_mask = 0;
+	int32_t delta;
+
+	/*
+	 * The XORs flip the sign bit of signed samples, which adds 32768 and maps
+	 * them in order onto 0..65535. The difference then needs no type-specific
+	 * cast. A 16-bit difference alone could not tell -2 from +65534.
+	 */
+	if (dtype == CMP_I16 || dtype == CMP_I16_IN_I32)
+		sign_bit_mask = 0x8000;
+	delta = (int32_t)(sample ^ sign_bit_mask) - (int32_t)(model ^ sign_bit_mask);
+
+	/*
+	 * We can rearrange the formula to get rid of one multiplication:
+	 *
+	 *   (model * rate + data * (16 - rate)) >> 4
+	 * = (model * (16 - w) + data * w) >> 4            substitute w = 16 - rate
+	 * = (model * 16 - model * w + data * w) >> 4      multiply out model * (16 - w)
+	 * = (16 * model + data * w - model * w) >> 4      reorder the terms
+	 * = (16 * model + (data - model) * w) >> 4        factor out w
+	 * = model + (((data - model) * w) >> 4)           move 16 * model out of the shift
+	 */
+	return (uint16_t)(model + (uint32_t)((delta * (int32_t)sample_weight) >> MODEL_SHIFT_BITS));
 }
 
 #endif /* CMP_COMMON_PREPROCESSING_H */
