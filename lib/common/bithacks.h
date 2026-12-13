@@ -217,6 +217,23 @@ static __inline ptrdiff_t align_down_offset(uintptr_t address, ptrdiff_t align)
 }
 
 
+/**
+ * @brief Sign-extend the low n_bits of a value to 32 bits
+ *
+ * @param value		value to sign-extend
+ * @param n_bits	width including the sign bit, in [0, 32]
+ * @returns the sign-extended value, or the unchanged value if n_bits is 0
+ * @see https://graphics.stanford.edu/~seander/bithacks.html#VariableSignExtend
+ */
+static __inline int32_t sign_extend(int32_t value, unsigned int n_bits)
+{
+	compile_time_assert((-1 >> 1) == -1, Arithmetic_shift_need);
+	unsigned int const extend_bits = (bitsizeof(value) - n_bits) & (bitsizeof(value) - 1);
+
+	return (int32_t)((uint32_t)value << extend_bits) >> extend_bits;
+}
+
+
 /** @brief Returns floor(log2(x)) or UINT_MAX if x = 0 */
 static __inline unsigned int ilog2(uint32_t x)
 {

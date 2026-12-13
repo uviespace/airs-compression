@@ -19,183 +19,13 @@
 #include <stddef.h>
 
 #include "preprocess.h"
+#include "iwt.h"
 #include "../cmp.h"
 #include "../common/sample_reader.h"
 #include "../common/compiler.h"
 #include "../common/bithacks.h"
 #include "../common/err_private.h"
 #include "../common/common_preprocess.h"
-
-
-/* ====== Helper Functions for Integer Wavelet Transform (IWT) ===== */
-/**
- * @brief Calculates the odd detail (high frequency) transform coefficient of the IWT
- *
- * @param centre	centre value of the kernel
- * @param left		left neighbour value
- * @param right		right neighbour value
- *
- * @returns the odd detail (high frequency) coefficient
- */
-
-static __inline int16_t iwt_odd_coefficient(int16_t centre, int16_t left, int16_t right)
-{
-	return (int16_t)(centre - floor_division_by_2(left + right));
-}
-
-/**
- * @brief Calculates the last odd detail (high frequency) transform coefficient of the IWT
- *
- * @param centre	centre value of the kernel
- * @param left		left neighbour value
- *
- * @returns the last odd detail (high frequency) coefficient
- */
-
-static __inline int16_t iwt_last_odd_coefficient(int16_t centre, int16_t left)
-{
-	return (int16_t)(centre - left);
-}
-
-
-/**
- * @brief Calculates the even approximation (low frequency) transform coefficient of the IWT
- *
- * @param centre		centre value of the kernel
- * @param odd_coef_left		left neighbour odd detail (high frequency) coefficient
- * @param odd_coef_right	right neighbour odd detail (high frequency) coefficient
- *
- * @returns the even approximation (low frequency) coefficient
- */
-
-static __inline int16_t iwt_even_coefficient(int16_t centre, int16_t odd_coef_left,
-					     int16_t odd_coef_right)
-{
-	return (int16_t)(centre + floor_division_by_4(odd_coef_left + odd_coef_right));
-}
-
-
-/**
- * @brief Calculates an edge even approximation (low frequency) transform coefficient of the IWT
- *
- * @param centre		centre value of the kernel
- * @param odd_coef_neighbour	neighbouring odd detail (high frequency) coefficient
- *
- * @returns the calculated edge even approximation (low frequency) coefficient
- */
-
-static __inline int16_t iwt_edge_even_coefficient(int16_t centre, int16_t odd_coef_neighbour)
-{
-	return (int16_t)(centre + floor_division_by_2(odd_coef_neighbour));
-}
-
-
-/* ====== Integer Wavelet Transform (IWT) Processing ====== */
-/**
- * @brief Perform single level integer wavelet transform (IWT) for int16_t data
- *
- * @param x	pointer to the input data
- * @param y	pointer to the output coefficients buffer (can be the same as x
- *		for in-place calculation)
- * @param n	total number of int16_t samples in input and output buffer
- * @param s	stride; spacing between elements processed; must be > 0
- *		(starts at 1, doubles each level in multi-level decomposition)
- *
- * @see implementation is based on equation (5.24) from
- *	D. Solomon, Data Compression, 4th ed, 2007, Springer, pp. 608-610
- *
- * Coefficient Arrangement:
- * - detail (high frequency) coefficients are stored on odd indexes
- * - approximation (low frequency) coefficients are stored on even indexes
- *
- */
-
-static void iwt_single_level_i16(const int16_t *x, int16_t *y, size_t n, size_t s)
-{
-	size_t i;
-
-	if (n == 0)
-		return;
-
-	/* Only one element: the output equals the input */
-	if (s >= n) {
-		y[0] = x[0];
-		return;
-	}
-
-	/* Two elements to process, handle as a special case */
-	if (2 * s >= n) {
-		y[s] = iwt_last_odd_coefficient(x[s], x[0]);
-		y[0] = iwt_edge_even_coefficient(x[0], y[s]);
-		return;
-	}
-
-	/* Compute the first two coefficients outside the loop for performance */
-	y[s] = iwt_odd_coefficient(x[s], x[0], x[2 * s]);
-	y[0] = iwt_edge_even_coefficient(x[0], y[s]);
-
-	/* Process the coefficients in the middle */
-	for (i = 2 * s; i < n - (2 * s); i += 2 * s) {
-		y[i + s] = iwt_odd_coefficient(x[i + s], x[i], x[i + (2 * s)]);
-		y[i] = iwt_even_coefficient(x[i], y[i - s], y[i + s]);
-	}
-
-	/* Compute the last coefficient(s) outside the loop for performance */
-	if (i < n - s) { /* two elements over? */
-		y[i + s] = iwt_last_odd_coefficient(x[i + s], x[i]);
-		y[i] = iwt_even_coefficient(x[i], y[i - s], y[i + s]);
-	} else {
-		y[i] = iwt_edge_even_coefficient(x[i], y[i - s]);
-	}
-}
-
-
-/**
- * @brief Performs a multi level integer wavelet transform (IWT) decomposition
- *	on int16_t data
- *
- * @param src_desc	source data descriptor pointer
- * @param output	output buffer for decomposition coefficients (has to be
- *			same size as the input)
- * @param num_samples	number of int16_t samples in the input data buffer
- */
-
-static void iwt_multi_level_decomposition_i16(const struct sample_desc *src_desc, int16_t *output,
-					      size_t num_samples)
-{
-	const int16_t *input;
-	size_t stride;
-	uint32_t i;
-
-	if (num_samples == 1) {
-		output[0] = sample_read_i16(src_desc, 0);
-		return;
-	}
-
-	switch (src_desc->dtype) {
-	case CMP_I16:
-	case CMP_U16:
-		input = src_desc->data;
-		break;
-	case CMP_I16_IN_I32:
-	case CMP_RAW12:
-	default:
-		/*
-		 * For non-contiguous 16-bit samples, extract them into a
-		 * contiguous array before applying the transform.
-		 */
-		for (i = 0; i < num_samples; i++)
-			output[i] = sample_read_i16(src_desc, i);
-		input = output;
-		break;
-	}
-
-
-	for (stride = 1; stride < num_samples; stride <<= 1) {
-		iwt_single_level_i16(input, output, num_samples, stride);
-		input = output;
-	}
-}
 
 
 /* ====== Preprocessing Method Functions ====== */
@@ -306,7 +136,7 @@ static uint32_t iwt_init(const struct sample_desc *src_desc, void *work_buf, uin
 	if (!is_aligned(work_buf, sizeof(*pre_cal_coefficient)))
 		return CMP_ERROR(WORK_BUF_UNALIGNED);
 
-	iwt_multi_level_decomposition_i16(src_desc, pre_cal_coefficient, src_desc->num_samples);
+	iwt_multi_level_i16(src_desc, pre_cal_coefficient);
 
 	return src_desc->num_samples;
 }

@@ -114,6 +114,13 @@ static __inline int16_t sample_read_i16(const struct sample_desc *desc, uint32_t
 }
 
 
+/** Reads the 16 bits of a sample as an unsigned value, for all data types */
+static __inline uint16_t sample_read_u16(const struct sample_desc *desc, uint32_t i)
+{
+	return (uint16_t)sample_read_i16(desc, i);
+}
+
+
 static __inline uint32_t get_eff_bit_depth(const struct sample_desc *desc)
 {
 	switch (desc->dtype) {

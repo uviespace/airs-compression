@@ -78,33 +78,13 @@ uint32_t cmp_encoder_params_check(enum cmp_encoder_type encoder_type, uint32_t e
 
 
 /**
- * @brief Sign-extend a value to fill the full width of the integer type
- *
- * @param value		value to sign-extend
- * @param n_bits	number of bits used to represent the value (including sign
- *			bit) in range [0, 32], if 0 returns the value unchained
- *
- * @see https://graphics.stanford.edu/~seander/bithacks.html#VariableSignExtend
- * @returns the sign-extended value
- */
-
-static int32_t sign_extend(int32_t value, unsigned int n_bits)
-{
-	compile_time_assert((-1 >> 1) == -1, Arithmetic_shift_need);
-	unsigned int const extend_bits = (bitsizeof(value) - n_bits) & (bitsizeof(value) - 1);
-
-	return (int32_t)((uint32_t)value << extend_bits) >> extend_bits;
-}
-
-
-/**
  * Map a signed integer to unsigned via ZigZag encoding
  *
  * @param value		signed integer to map
  * @param n_bits	number of bits needed to represent the highest possible
  *			value in range [1, 32]; 0 if treated as 32 bits
  *
- * This function maps negative values to uneven numbers and positive values to
+ * This function maps negative values to odd numbers and nonnegative values to
  * even numbers: 0 -> 0, -1 -> 1, 1 -> 2, -2 -> 3, ...  value_MAX -> 2^n_bits - 2,
  *               value_MIN -> 2^n_bits - 1
  *
