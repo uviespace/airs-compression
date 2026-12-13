@@ -190,63 +190,66 @@ static __inline unsigned int golomb_codeword(const struct cmp_encoder *enc, uint
 }
 
 
-static void cmp_encoder_encode(const struct cmp_encoder *enc, int16_t value,
-			       struct bitstream_writer *bs)
+/* Append a mapped value, using an escape when needed. */
+static void encode_mapped(const struct cmp_encoder *enc, uint32_t mapped,
+			  enum cmp_encoder_type encoder_type, struct bitstream_writer *bs)
 {
 	unsigned int cw_len;
 	uint32_t cw;
+
+	if (mapped < enc->outlier) {
+		/* Add 1 for non-outlier values to make space for 0 as escape symbol. */
+		if (encoder_type == CMP_ENCODER_GOLOMB_ZERO)
+			mapped++;
+		cw_len = golomb_codeword(enc, mapped, &cw);
+		bitstream_add_bits32(bs, cw, cw_len);
+	} else if (encoder_type == CMP_ENCODER_GOLOMB_ZERO) {
+		/*
+		 * A Golomb codeword of 0 indicates raw (unencoded) mapped data follows.
+		 * Combine Golomb(0) and raw data into a single write for efficiency.
+		 */
+		compile_time_assert(CMP_MAX_BITS_ZERO_ESCAPE <= 32, zero_escape_too_large);
+		bitstream_add_bits32(bs, mapped, enc->g_par_log2 + 1 + enc->n_bits);
+	} else {
+		/*
+		 * Multi-escape:
+		 * 1. Determine the "escape level" based on how many raw
+		 *    bits are needed for diff = mapped - outlier.
+		 *    level 0: 1-2 raw bits (including 0)
+		 *    level 1: 3-4 raw bits
+		 *    ...
+		 * 2. Golomb-encode the escape_symbol = outlier + escape_level.
+		 * 3. Append 'diff' using raw bits
+		 */
+		uint32_t const diff = mapped - enc->outlier;
+		unsigned int const level = diff < 4 ? 0 : ilog2(diff) / 2;
+
+		cw_len = golomb_codeword(enc, enc->outlier + level, &cw);
+		bitstream_add_bits32(bs, cw, cw_len);
+		bitstream_add_bits32(bs, diff, (level + 1) * 2);
+	}
+}
+
+
+static void cmp_encoder_encode(const struct cmp_encoder *enc, int16_t value,
+			       struct bitstream_writer *bs)
+{
+	uint32_t mapped;
 
 	switch (enc->encoder_type) {
 	case CMP_ENCODER_UNCOMPRESSED:
 		bitstream_add_bits32(bs, (uint16_t)value, enc->n_bits);
 		break;
 
-	case CMP_ENCODER_GOLOMB_ZERO: {
-		uint16_t const mapped = (uint16_t)map_to_unsigned(value, enc->n_bits);
-
-		if (mapped < enc->outlier) {
-			/* add 1 for non-outlier values to make space for 0 as escape symbol */
-			cw_len = golomb_codeword(enc, (uint32_t)mapped + 1, &cw);
-			bitstream_add_bits32(bs, cw, cw_len);
-		} else {
-			/* A Golomb codeword of 0 indicates raw (unencoded) mapped data follows.
-			 * Combine Golomb(0) and raw data into a single write for efficiency.
-			 */
-			compile_time_assert(CMP_MAX_BITS_ZERO_ESCAPE <= 32, zero_escape_too_large);
-			/* Code word for Golomb(0) contains only zeros. */
-			unsigned int const leading_zeros = enc->g_par_log2 + 1;
-
-			bitstream_add_bits32(bs, mapped, leading_zeros + enc->n_bits);
-		}
+	case CMP_ENCODER_GOLOMB_ZERO:
+		mapped = map_to_unsigned(value, enc->n_bits);
+		encode_mapped(enc, mapped, CMP_ENCODER_GOLOMB_ZERO, bs);
 		break;
-	}
 
-	case CMP_ENCODER_GOLOMB_MULTI: {
-		uint16_t const mapped = (uint16_t)map_to_unsigned(value, enc->n_bits);
-
-		if (mapped < enc->outlier) {
-			cw_len = golomb_codeword(enc, mapped, &cw);
-			bitstream_add_bits32(bs, cw, cw_len);
-		} else {
-			/*
-			 * Multi-escape:
-			 * 1. Determine the "escape level" based on how many raw
-			 *    bits are needed for diff = mapped - outlier.
-			 *    level 0: 1-2 raw bits (including 0)
-			 *    level 1: 3-4 raw bits
-			 *    ...
-			 * 2. Golomb-encode the escape_symbol = outlier + escape_level.
-			 * 3. Append 'diff' using raw bits
-			 */
-			uint32_t const diff = mapped - enc->outlier;
-			unsigned int const level = diff < 4 ? 0 : ilog2(diff) / 2;
-
-			cw_len = golomb_codeword(enc, enc->outlier + level, &cw);
-			bitstream_add_bits32(bs, cw, cw_len);
-			bitstream_add_bits32(bs, diff, (level + 1) * 2);
-		}
+	case CMP_ENCODER_GOLOMB_MULTI:
+		mapped = map_to_unsigned(value, enc->n_bits);
+		encode_mapped(enc, mapped, CMP_ENCODER_GOLOMB_MULTI, bs);
 		break;
-	}
 	}
 }
 
