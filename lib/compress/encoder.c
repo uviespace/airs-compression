@@ -260,6 +260,9 @@ static uint32_t encode_pairs(const struct cmp_encoder *enc, const struct sample_
 	};
 
 	unsigned int const n_bits = values->dtype == CMP_RAW12 ? 12 : 16;
+
+	/* A local copy of the writer stays in registers. */
+	struct bitstream_writer writer = *bs;
 	const uint8_t *src = values->data;
 
 	uint32_t last = 0; /* DIFF starts with a predictor of zero. */
@@ -269,7 +272,7 @@ static uint32_t encode_pairs(const struct cmp_encoder *enc, const struct sample_
 		return 0;
 
 	while (values->num_samples - i >= BLOCK_VALUES &&
-	       bitstream_can_add_unchecked(bs, BLOCK_MAX_BITS)) {
+	       bitstream_can_add_unchecked(&writer, BLOCK_MAX_BITS)) {
 		uint32_t j;
 
 		for (j = 0; j < BLOCK_VALUES; j += 2) {
@@ -304,11 +307,12 @@ static uint32_t encode_pairs(const struct cmp_encoder *enc, const struct sample_
 			x = map_to_unsigned((int32_t)x, n_bits);
 			y = map_to_unsigned((int32_t)y, n_bits);
 
-			encode_mapped(enc, x, enc->encoder_type, 0, bs);
-			encode_mapped(enc, y, enc->encoder_type, 0, bs);
+			encode_mapped(enc, x, enc->encoder_type, 0, &writer);
+			encode_mapped(enc, y, enc->encoder_type, 0, &writer);
 		}
 		i += BLOCK_VALUES;
 	}
+	*bs = writer;
 	return i;
 }
 
