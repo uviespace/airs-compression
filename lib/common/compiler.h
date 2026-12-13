@@ -136,6 +136,22 @@
 
 
 /**
+ * @brief Forces a function to be inlined
+ *
+ * The compiler's inlining heuristics stop at a size limit. Use it where a
+ * loop is specialised by inlining. Other compilers get a plain inline hint.
+ */
+
+#if defined(__GNUC__) || defined(__clang__)
+#  define ALWAYS_INLINE __inline __attribute__((__always_inline__))
+#elif defined(_MSC_VER)
+#  define ALWAYS_INLINE __forceinline
+#else
+#  define ALWAYS_INLINE __inline
+#endif
+
+
+/**
  * @brief Fall-through case statement annotations
  */
 

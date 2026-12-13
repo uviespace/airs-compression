@@ -159,16 +159,26 @@ static uint32_t map_to_unsigned(int32_t value, unsigned int n_bits)
  * @param enc		initialised Golomb encoder
  * @param value		value to be encoded, must be smaller than
  *			golomb_upper_bound()
+ * @param rice		non-zero if the Golomb parameter is a power of two
  * @param cw		pointer where the codeword is stored
  *
  * @returns the length of the codeword in bits
  */
 
 static __inline unsigned int golomb_codeword(const struct cmp_encoder *enc, uint32_t value,
-					     uint32_t *cw)
+					     int rice, uint32_t *cw)
 {
 	uint32_t const cutoff = (2U << enc->g_par_log2) - enc->g_par; /* members in group 0 */
 
+	if (rice) {
+		uint32_t const quotient = value >> enc->g_par_log2;
+		uint32_t const remainder = value & (enc->g_par - 1);
+		uint32_t const rice_base = enc->g_par << 1;
+		uint32_t const prefix = (rice_base << quotient) - rice_base;
+
+		*cw = prefix | remainder;
+		return quotient + enc->g_par_log2 + 1;
+	}
 	if (value < cutoff) { /* group 0 */
 		*cw = value;
 		return enc->g_par_log2 + 1;
@@ -204,9 +214,9 @@ static __inline void add_bits32(struct bitstream_writer *bs, uint32_t value, uns
  * Append a mapped value, using an escape when needed. If checked is 0, the
  * caller must ensure the room with bitstream_can_add_unchecked().
  */
-static __inline void encode_mapped(const struct cmp_encoder *enc, uint32_t mapped,
-				   enum cmp_encoder_type encoder_type, int checked,
-				   struct bitstream_writer *bs)
+static ALWAYS_INLINE void encode_mapped(const struct cmp_encoder *enc, uint32_t mapped,
+					enum cmp_encoder_type encoder_type, int rice, int checked,
+					struct bitstream_writer *bs)
 {
 	unsigned int cw_len;
 	uint32_t cw;
@@ -215,7 +225,7 @@ static __inline void encode_mapped(const struct cmp_encoder *enc, uint32_t mappe
 		/* Add 1 for non-outlier values to make space for 0 as escape symbol. */
 		if (encoder_type == CMP_ENCODER_GOLOMB_ZERO)
 			mapped++;
-		cw_len = golomb_codeword(enc, mapped, &cw);
+		cw_len = golomb_codeword(enc, mapped, rice, &cw);
 		add_bits32(bs, cw, cw_len, checked);
 	} else if (encoder_type == CMP_ENCODER_GOLOMB_ZERO) {
 		/*
@@ -238,7 +248,7 @@ static __inline void encode_mapped(const struct cmp_encoder *enc, uint32_t mappe
 		uint32_t const diff = mapped - enc->outlier;
 		unsigned int const level = diff < 4 ? 0 : ilog2(diff) / 2;
 
-		cw_len = golomb_codeword(enc, enc->outlier + level, &cw);
+		cw_len = golomb_codeword(enc, enc->outlier + level, rice, &cw);
 		add_bits32(bs, cw, cw_len, checked);
 		add_bits32(bs, diff, (level + 1) * 2, checked);
 	}
@@ -250,8 +260,10 @@ static __inline void encode_mapped(const struct cmp_encoder *enc, uint32_t mappe
  * Returns the number of values encoded. MODEL updates the model of the
  * encoded values in place.
  */
-static uint32_t encode_pairs(const struct cmp_encoder *enc, const struct sample_desc *values,
-			     uint16_t *model, struct bitstream_writer *bs)
+static ALWAYS_INLINE uint32_t encode_pairs_loop(enum cmp_encoder_type encoder_type, int rice,
+						const struct cmp_encoder *enc,
+						const struct sample_desc *values, uint16_t *model,
+						struct bitstream_writer *bs)
 {
 	enum {
 		BLOCK_VALUES = 64,
@@ -267,9 +279,6 @@ static uint32_t encode_pairs(const struct cmp_encoder *enc, const struct sample_
 
 	uint32_t last = 0; /* DIFF starts with a predictor of zero. */
 	uint32_t i = 0;
-
-	if (enc->encoder_type == CMP_ENCODER_UNCOMPRESSED)
-		return 0;
 
 	while (values->num_samples - i >= BLOCK_VALUES &&
 	       bitstream_can_add_unchecked(&writer, BLOCK_MAX_BITS)) {
@@ -307,8 +316,8 @@ static uint32_t encode_pairs(const struct cmp_encoder *enc, const struct sample_
 			x = map_to_unsigned((int32_t)x, n_bits);
 			y = map_to_unsigned((int32_t)y, n_bits);
 
-			encode_mapped(enc, x, enc->encoder_type, 0, &writer);
-			encode_mapped(enc, y, enc->encoder_type, 0, &writer);
+			encode_mapped(enc, x, encoder_type, rice, 0, &writer);
+			encode_mapped(enc, y, encoder_type, rice, 0, &writer);
 		}
 		i += BLOCK_VALUES;
 	}
@@ -317,9 +326,24 @@ static uint32_t encode_pairs(const struct cmp_encoder *enc, const struct sample_
 }
 
 
+static uint32_t encode_pairs(const struct cmp_encoder *enc, const struct sample_desc *values,
+			     uint16_t *model, struct bitstream_writer *bs)
+{
+	if (enc->encoder_type == CMP_ENCODER_UNCOMPRESSED)
+		return 0;
+
+	/* Select the Rice loop once before reading the pairs. */
+	if (is_power_of_two(enc->g_par))
+		return encode_pairs_loop(enc->encoder_type, 1, enc, values, model, bs);
+
+	return encode_pairs_loop(enc->encoder_type, 0, enc, values, model, bs);
+}
+
+
 static void cmp_encoder_encode(const struct cmp_encoder *enc, int16_t value,
 			       struct bitstream_writer *bs)
 {
+	int const rice = is_power_of_two(enc->g_par);
 	uint32_t mapped;
 
 	switch (enc->encoder_type) {
@@ -329,12 +353,12 @@ static void cmp_encoder_encode(const struct cmp_encoder *enc, int16_t value,
 
 	case CMP_ENCODER_GOLOMB_ZERO:
 		mapped = map_to_unsigned(value, enc->n_bits);
-		encode_mapped(enc, mapped, CMP_ENCODER_GOLOMB_ZERO, 1, bs);
+		encode_mapped(enc, mapped, CMP_ENCODER_GOLOMB_ZERO, rice, 1, bs);
 		break;
 
 	case CMP_ENCODER_GOLOMB_MULTI:
 		mapped = map_to_unsigned(value, enc->n_bits);
-		encode_mapped(enc, mapped, CMP_ENCODER_GOLOMB_MULTI, 1, bs);
+		encode_mapped(enc, mapped, CMP_ENCODER_GOLOMB_MULTI, rice, 1, bs);
 		break;
 	}
 }
