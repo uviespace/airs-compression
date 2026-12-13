@@ -152,6 +152,22 @@
 
 
 /**
+ * @brief Tells the compiler that a condition is usually true
+ *
+ * The compiler can then lay out the code so that the expected case falls
+ * through. Other compilers evaluate the condition unchanged.
+ */
+
+#ifndef likely
+#  if defined(__GNUC__) || defined(__clang__)
+#    define likely(x) __builtin_expect(!!(x), 1)
+#  else
+#    define likely(x) (x)
+#  endif
+#endif
+
+
+/**
  * @brief Fall-through case statement annotations
  */
 
