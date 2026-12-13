@@ -152,6 +152,19 @@
 
 
 /**
+ * @brief Keeps a function out of line
+ */
+
+#if defined(__GNUC__) || defined(__clang__)
+#  define NOINLINE __attribute__((__noinline__))
+#elif defined(_MSC_VER)
+#  define NOINLINE __declspec(noinline)
+#else
+#  define NOINLINE
+#endif
+
+
+/**
  * @brief Tells the compiler that a condition is usually true
  *
  * The compiler can then lay out the code so that the expected case falls

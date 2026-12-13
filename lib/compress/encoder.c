@@ -580,9 +580,13 @@ static ALWAYS_INLINE void encode_mapped_pair(const struct cmp_encoder *enc, uint
  * Encode whole blocks as long as the destination has room for them.
  * Returns the number of values encoded. MODEL updates the model of the
  * encoded values in place.
+ *
+ * If a caller passes constants for dtype and preprocessing, the compiler removes the
+ * if branches for them from the loop. See DEFINE_PAIR_LOOP().
  */
-static ALWAYS_INLINE uint32_t encode_pairs_loop(enum cmp_encoder_type encoder_type, int rice,
-						const struct cmp_encoder *enc,
+static ALWAYS_INLINE uint32_t encode_pairs_loop(enum cmp_type dtype,
+						enum cmp_preprocessing preprocessing,
+						const struct cmp_encoder *encoder,
 						const struct sample_desc *values, uint16_t *model,
 						struct bitstream_writer *bs)
 {
@@ -592,11 +596,18 @@ static ALWAYS_INLINE uint32_t encode_pairs_loop(enum cmp_encoder_type encoder_ty
 		BLOCK_MAX_BITS = BLOCK_VALUES * CMP_MAX_BITS_PER_SAMPLE
 	};
 
-	unsigned int const n_bits = values->dtype == CMP_RAW12 ? 12 : 16;
+	unsigned int const n_bits = dtype == CMP_RAW12 ? 12 : 16;
 
-	/* A local copy of the writer stays in registers. */
+	/*
+	 * Work on local copies of the structs. Through the pointers the
+	 * compiler has to load the members again for every pair, because
+	 * writing the output might change them.
+	 */
 	struct bitstream_writer writer = *bs;
+	struct cmp_encoder const enc = *encoder;
 	const uint8_t *src = values->data;
+
+	int const rice = is_power_of_two(enc.g_par);
 
 	uint32_t last = 0; /* DIFF starts with a predictor of zero. */
 	uint32_t i = 0;
@@ -608,8 +619,8 @@ static ALWAYS_INLINE uint32_t encode_pairs_loop(enum cmp_encoder_type encoder_ty
 		for (j = 0; j < BLOCK_VALUES; j += 2) {
 			uint32_t a, b, x, y;
 
-			src += sample_read_pair(src, values->dtype, &a, &b);
-			switch (enc->preprocessing) {
+			src += sample_read_pair(src, dtype, &a, &b);
+			switch (preprocessing) {
 			case CMP_PREPROCESS_DIFF:
 				x = a - last;
 				y = b - a;
@@ -618,10 +629,10 @@ static ALWAYS_INLINE uint32_t encode_pairs_loop(enum cmp_encoder_type encoder_ty
 			case CMP_PREPROCESS_MODEL:
 				x = a - model[0];
 				y = b - model[1];
-				model[0] = update_model((uint16_t)a, model[0], enc->sample_weight,
-							values->dtype);
-				model[1] = update_model((uint16_t)b, model[1], enc->sample_weight,
-							values->dtype);
+				model[0] = update_model((uint16_t)a, model[0], enc.sample_weight,
+							dtype);
+				model[1] = update_model((uint16_t)b, model[1], enc.sample_weight,
+							dtype);
 				model += 2;
 				break;
 			case CMP_PREPROCESS_NONE:
@@ -634,7 +645,7 @@ static ALWAYS_INLINE uint32_t encode_pairs_loop(enum cmp_encoder_type encoder_ty
 
 			x = map_to_unsigned((int32_t)x, n_bits);
 			y = map_to_unsigned((int32_t)y, n_bits);
-			encode_mapped_pair(enc, x, y, encoder_type, rice, &writer);
+			encode_mapped_pair(&enc, x, y, enc.encoder_type, rice, &writer);
 		}
 		i += BLOCK_VALUES;
 	}
@@ -643,17 +654,79 @@ static ALWAYS_INLINE uint32_t encode_pairs_loop(enum cmp_encoder_type encoder_ty
 }
 
 
+/*
+ * All block loops below are NOINLINE on purpose. Otherwise, GCC merges them into one
+ * big function, where they share the registers. RAW12 DIFF is then 3% to 7% slower.
+ */
+
+/* For the rare combinations. Slower, because the if branches stay in the loop. */
+static NOINLINE uint32_t encode_pairs_generic(const struct cmp_encoder *enc,
+					      const struct sample_desc *values, uint16_t *model,
+					      struct bitstream_writer *bs)
+{
+	return encode_pairs_loop(values->dtype, enc->preprocessing, enc, values, model, bs);
+}
+
+
+/*
+ * The common combinations of data type and preprocessing get a loop of their own.
+ * encode_pairs_loop() is inlined with constants, so the compiler removes the if
+ * branches for them from the loop.
+ */
+#define DEFINE_PAIR_LOOP(name, dtype, preprocessing)                                     \
+	static NOINLINE uint32_t name(const struct cmp_encoder *enc,                     \
+				      const struct sample_desc *values, uint16_t *model, \
+				      struct bitstream_writer *bs)                       \
+	{                                                                                \
+		return encode_pairs_loop(dtype, preprocessing, enc, values, model, bs);  \
+	}
+
+DEFINE_PAIR_LOOP(encode_pairs_16_none, CMP_I16, CMP_PREPROCESS_NONE) /* also U16 and IWT */
+DEFINE_PAIR_LOOP(encode_pairs_16_diff, CMP_I16, CMP_PREPROCESS_DIFF) /* also U16 */
+DEFINE_PAIR_LOOP(encode_pairs_i32_diff, CMP_I16_IN_I32, CMP_PREPROCESS_DIFF)
+DEFINE_PAIR_LOOP(encode_pairs_raw12_diff, CMP_RAW12, CMP_PREPROCESS_DIFF)
+DEFINE_PAIR_LOOP(encode_pairs_u16_model, CMP_U16, CMP_PREPROCESS_MODEL)
+DEFINE_PAIR_LOOP(encode_pairs_i16_model, CMP_I16, CMP_PREPROCESS_MODEL)
+DEFINE_PAIR_LOOP(encode_pairs_i32_model, CMP_I16_IN_I32, CMP_PREPROCESS_MODEL)
+
+
 static uint32_t encode_pairs(const struct cmp_encoder *enc, const struct sample_desc *values,
 			     uint16_t *model, struct bitstream_writer *bs)
 {
 	if (enc->encoder_type == CMP_ENCODER_UNCOMPRESSED)
 		return 0;
 
-	/* Select the Rice loop once before reading the pairs. */
-	if (is_power_of_two(enc->g_par))
-		return encode_pairs_loop(enc->encoder_type, 1, enc, values, model, bs);
-
-	return encode_pairs_loop(enc->encoder_type, 0, enc, values, model, bs);
+	switch (enc->preprocessing) {
+	case CMP_PREPROCESS_DIFF:
+		switch (values->dtype) {
+		case CMP_U16:
+		case CMP_I16:
+			return encode_pairs_16_diff(enc, values, model, bs);
+		case CMP_I16_IN_I32:
+			return encode_pairs_i32_diff(enc, values, model, bs);
+		case CMP_RAW12:
+			return encode_pairs_raw12_diff(enc, values, model, bs);
+		}
+		break;
+	case CMP_PREPROCESS_NONE:
+	case CMP_PREPROCESS_IWT: /* the coefficients are I16 and need nothing more */
+		if (values->dtype == CMP_U16 || values->dtype == CMP_I16)
+			return encode_pairs_16_none(enc, values, model, bs);
+		break;
+	case CMP_PREPROCESS_MODEL:
+		switch (values->dtype) {
+		case CMP_U16:
+			return encode_pairs_u16_model(enc, values, model, bs);
+		case CMP_I16:
+			return encode_pairs_i16_model(enc, values, model, bs);
+		case CMP_I16_IN_I32:
+			return encode_pairs_i32_model(enc, values, model, bs);
+		case CMP_RAW12:
+			break;
+		}
+		break;
+	}
+	return encode_pairs_generic(enc, values, model, bs);
 }
 
 
