@@ -537,6 +537,23 @@ void test_compression_detects_too_small_work_buffer(const struct t_fixture *fix)
 }
 
 
+void test_iwt_reports_too_large_source_before_too_small_work_buffer(void)
+{
+	/* The size is checked before the first sample is read. */
+	const uint16_t src[1] = { 0 };
+	uint32_t work_buf[1]; /* too small */
+	DST_ALIGNED_U8 dst[CMP_HDR_SIZE];
+	struct cmp_params params = { 0 };
+	struct cmp_context ctx;
+
+	params.primary_preprocessing = CMP_PREPROCESS_IWT;
+	TEST_ASSERT_CMP_SUCCESS(cmp_initialise(&ctx, &params, work_buf, sizeof(work_buf)));
+
+	TEST_ASSERT_EQUAL_CMP_ERROR(CMP_ERR_HDR_ORIGINAL_TOO_LARGE,
+				    cmp_compress_u16(&ctx, dst, sizeof(dst), src, 1UL << 24));
+}
+
+
 TEST_MATRIX([&t_fix_u16, &t_fix_i16, &t_fix_i16_in_i32, &t_fix_raw12])
 void test_non_model_preprocessing_src_size_change_allowed(const struct t_fixture *fix)
 {

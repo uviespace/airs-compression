@@ -11,10 +11,12 @@
 #define CMP_COMMON_PREPROCESSING_H
 
 #include <stdint.h>
+#include <string.h>
 
 #include "../cmp.h"
 #include "bithacks.h"
 #include "compiler.h"
+#include "sample_reader.h"
 
 
 /** Maximum allowed model adaptation rate parameter  */
@@ -63,6 +65,31 @@ static __inline uint32_t model_buffer_size(uint32_t num_samples)
 {
 	/* Store one 16-bit value per sample for every input format. */
 	return num_samples * sizeof(int16_t);
+}
+
+
+/**
+ * @brief Initialises the model with the samples that start a model sequence
+ *
+ * @param model		model buffer of at least model_buffer_size() bytes
+ * @param src_desc	samples that become the model
+ */
+static __inline void model_init(uint16_t *model, const struct sample_desc *src_desc)
+{
+	uint32_t i;
+
+	switch (src_desc->dtype) {
+	case CMP_I16:
+	case CMP_U16:
+		memcpy(model, src_desc->data, get_packed_size(src_desc));
+		break;
+	case CMP_I16_IN_I32:
+	case CMP_RAW12:
+	default:
+		for (i = 0; i < src_desc->num_samples; i++)
+			model[i] = sample_read_u16(src_desc, i);
+		break;
+	}
 }
 
 

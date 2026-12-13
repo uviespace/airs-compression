@@ -7,16 +7,20 @@
  * @brief Data Compression Encoder Implementation
  */
 
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
 #include "encoder.h"
+#include "iwt.h"
 #include "../cmp.h"
 #include "../common/bitstream_writer.h"
 #include "../common/err_private.h"
 #include "../common/bithacks.h"
 #include "../common/compiler.h"
 #include "../common/golomb.h"
+#include "../common/common_preprocess.h"
+#include "../common/sample_reader.h"
 
 enum {
 	CMP_MAX_BITS_ZERO_ESCAPE =
@@ -27,15 +31,47 @@ enum {
 };
 
 
-uint32_t cmp_encoder_init(struct cmp_encoder *enc, enum cmp_encoder_type encoder_type,
-			  uint32_t encoder_param, uint32_t outlier, uint32_t n_bits)
+struct cmp_encoder {
+	enum cmp_encoder_type encoder_type;   /* Algorithm used for encoding samples */
+	uint32_t g_par;                       /* Golomb parameter */
+	uint32_t g_par_log2;                  /* Precomputed log2(g_par) for performance */
+	uint32_t outlier;                     /* Threshold value for encoding outliers */
+	uint32_t n_bits;                      /* Number of bits to encode */
+	enum cmp_preprocessing preprocessing; /* Preprocessing method */
+	uint32_t model_rate;                  /* Model adaptation rate (MODEL) */
+};
+
+
+/* Number of bits of the values that the encoder gets */
+static unsigned int encoder_value_bits(const struct cmp_setup *setup, enum cmp_type dtype)
+{
+	/*
+	 * Using UNCOMPRESSED with preprocessing is mainly useful for testing
+	 * the preprocessing. Write the int16_t preprocessing output as 16-bit
+	 * big endian values to keep the output format consistent (also for
+	 * RAW12 data).
+	 */
+	if (setup->preprocessing != CMP_PREPROCESS_NONE &&
+	    setup->encoder_type == CMP_ENCODER_UNCOMPRESSED)
+		return 16;
+
+	return preprocessing_get_output_bits(setup->preprocessing, dtype);
+}
+
+
+static uint32_t cmp_encoder_init(struct cmp_encoder *enc, struct cmp_setup *s, enum cmp_type dtype)
 {
 	if (!enc)
 		return CMP_ERROR(INT_ENCODER);
-
 	memset(enc, 0, sizeof(*enc));
-	enc->encoder_type = encoder_type;
-	enc->n_bits = n_bits;
+
+	if (!s)
+		return CMP_ERROR(INT_ENCODER);
+
+	enc->encoder_type = s->encoder_type;
+	enc->n_bits = encoder_value_bits(s, dtype);
+	enc->preprocessing = s->preprocessing;
+	enc->model_rate = s->model_rate;
 
 	switch (enc->encoder_type) {
 	case CMP_ENCODER_UNCOMPRESSED:
@@ -43,19 +79,20 @@ uint32_t cmp_encoder_init(struct cmp_encoder *enc, enum cmp_encoder_type encoder
 
 	case CMP_ENCODER_GOLOMB_ZERO:
 	case CMP_ENCODER_GOLOMB_MULTI:
-		if (encoder_param < CMP_MIN_GOLOMB_PAR || encoder_param > CMP_MAX_GOLOMB_PAR)
+		if (s->encoder_param < CMP_MIN_GOLOMB_PAR || s->encoder_param > CMP_MAX_GOLOMB_PAR)
 			return CMP_ERROR(PARAMS_INVALID);
-		enc->g_par = encoder_param;
-		enc->g_par_log2 = ilog2(encoder_param);
+		enc->g_par = s->encoder_param;
+		enc->g_par_log2 = ilog2(enc->g_par);
 
 		if (enc->encoder_type == CMP_ENCODER_GOLOMB_ZERO)
-			enc->outlier = golomb_optimal_outlier_zero(enc->g_par, n_bits);
+			enc->outlier = golomb_optimal_outlier_zero(enc->g_par, enc->n_bits);
 		else
-			enc->outlier = outlier;
+			enc->outlier = s->outlier;
 
 		/* ensure we do not Golomb-encode too large values */
-		enc->outlier = min_u32(enc->outlier,
-				       golomb_upper_bound(enc->g_par, enc->encoder_type, n_bits));
+		enc->outlier =
+			min_u32(enc->outlier,
+				golomb_upper_bound(enc->g_par, enc->encoder_type, enc->n_bits));
 		if (enc->outlier == 0)
 			return CMP_ERROR(PARAMS_INVALID);
 		break;
@@ -64,6 +101,8 @@ uint32_t cmp_encoder_init(struct cmp_encoder *enc, enum cmp_encoder_type encoder
 		return CMP_ERROR(PARAMS_INVALID);
 	}
 
+	/* Report the outlier that the encoder uses. */
+	s->outlier = enc->outlier;
 	return CMP_ERROR(NO_ERROR);
 }
 
@@ -72,8 +111,13 @@ uint32_t cmp_encoder_params_check(enum cmp_encoder_type encoder_type, uint32_t e
 				  uint32_t outlier)
 {
 	struct cmp_encoder enc_dummy;
+	struct cmp_setup setup = { 0 };
 
-	return cmp_encoder_init(&enc_dummy, encoder_type, encoder_param, outlier, 16);
+	setup.preprocessing = CMP_PREPROCESS_NONE;
+	setup.encoder_type = encoder_type;
+	setup.encoder_param = encoder_param;
+	setup.outlier = outlier;
+	return cmp_encoder_init(&enc_dummy, &setup, CMP_I16);
 }
 
 
@@ -146,7 +190,8 @@ static __inline unsigned int golomb_codeword(const struct cmp_encoder *enc, uint
 }
 
 
-void cmp_encoder_encode(const struct cmp_encoder *enc, int16_t value, struct bitstream_writer *bs)
+static void cmp_encoder_encode(const struct cmp_encoder *enc, int16_t value,
+			       struct bitstream_writer *bs)
 {
 	unsigned int cw_len;
 	uint32_t cw;
@@ -211,4 +256,98 @@ uint64_t cmp_encoder_max_compressed_size(uint32_t num_samples)
 	uint64_t const max_bits = (uint64_t)num_samples * CMP_MAX_BITS_PER_SAMPLE;
 
 	return div_round_up_u64(max_bits, 8);
+}
+
+
+/* fast shortcut for uncompressed data */
+static void write_uncompressed(struct bitstream_writer *bs, const struct sample_desc *src_desc)
+{
+	switch (src_desc->dtype) {
+	case CMP_I16:
+	case CMP_U16:
+		bitstream_add_be16_array(bs, src_desc->data, src_desc->num_samples);
+		break;
+	case CMP_I16_IN_I32:
+		bitstream_add_be16_in_32_array(bs, src_desc->data, src_desc->num_samples);
+		break;
+	case CMP_RAW12:
+	default:
+		/*
+		 * For the CMP_RAW12 byte format, the packed size is the actual size
+		 * and does not depend on the platform. Copy it as a byte array.
+		 */
+		bitstream_add_bytes(bs, src_desc->data, get_packed_size(src_desc));
+		break;
+	}
+}
+
+
+static void encode_singles(const struct cmp_encoder *enc, const struct sample_desc *values,
+			   uint16_t *model, struct bitstream_writer *bs)
+{
+	uint32_t i;
+	uint32_t previous = 0;
+
+	for (i = 0; i < values->num_samples; i++) {
+		uint32_t const sample = sample_read_u16(values, i);
+		uint32_t residual;
+
+		switch (enc->preprocessing) {
+		case CMP_PREPROCESS_DIFF:
+			residual = sample - previous;
+			break;
+		case CMP_PREPROCESS_MODEL:
+			residual = sample - model[i];
+			break;
+		case CMP_PREPROCESS_NONE:
+		case CMP_PREPROCESS_IWT:
+		default:
+			residual = sample;
+			break;
+		}
+
+		cmp_encoder_encode(enc, (int16_t)(residual & 0xFFFFU), bs);
+		if (cmp_is_error_int(bitstream_error(bs)))
+			break;
+
+		if (enc->preprocessing == CMP_PREPROCESS_MODEL)
+			model[i] = (uint16_t)update_model((int16_t)sample, (int16_t)model[i],
+							  (int)enc->model_rate, values->dtype);
+
+		previous = sample;
+	}
+}
+
+
+uint32_t cmp_encode(struct cmp_setup *s, const struct sample_desc *src, void *work_buf,
+		    struct bitstream_writer *bs)
+{
+	struct cmp_encoder enc;
+	struct sample_desc values = *src;
+	uint16_t *model = s->preprocessing == CMP_PREPROCESS_MODEL ? work_buf : NULL;
+	uint32_t ret;
+
+	ret = cmp_encoder_init(&enc, s, src->dtype);
+	if (cmp_is_error_int(ret))
+		return ret;
+
+	if (s->preprocessing == CMP_PREPROCESS_NONE &&
+	    s->encoder_type == CMP_ENCODER_UNCOMPRESSED) {
+		write_uncompressed(bs, src);
+		return bitstream_flush(bs);
+	}
+
+	/*
+	 * Unlike DIFF and MODEL, the IWT needs all samples first. Compute the coefficients
+	 * into the work buffer and encode them without further preprocessing.
+	 */
+	if (s->preprocessing == CMP_PREPROCESS_IWT) {
+		iwt_multi_level_i16(src, work_buf);
+		values.data = work_buf;
+		values.dtype = CMP_I16;
+	}
+
+	encode_singles(&enc, &values, model, bs);
+
+	return bitstream_flush(bs);
 }
