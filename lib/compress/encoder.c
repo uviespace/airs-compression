@@ -5,6 +5,240 @@
  * @copyright GPL-2.0
  *
  * @brief Data Compression Encoder Implementation
+ *
+ *
+ * How the Golomb encoder works
+ *
+ * golomb_codeword() does not build the codewords the textbook way. For a symbol
+ * s, it only does this:
+ *
+ *   g        = ((s + group_bias) * recip) >> 32
+ *   codeword = s + offsets[g]
+ *   length   = b + 1 + g
+ *
+ * golomb_init() prepares group_bias, recip and offsets[]. The steps below
+ * explain where they come from and why the result is the Golomb code. All
+ * examples use m = 5.
+ *
+ *   m        Golomb parameter (g_par), from 1 to 2^16 - 1
+ *   b        floor(log2(m)) (g_par_log2)
+ *   base     2 << b, the smallest power of two larger than m
+ *   cutoff   base - m
+ *   s        symbol to encode (step 6)
+ *   g        group of the symbol (step 2)
+ *
+ * In the formulas, / is the exact division. floor() rounds down to a whole
+ * number, so floor(x / y) is what x / y gives in C.
+ *
+ *
+ * 1. The textbook code
+ *
+ * Divide s by m to get the quotient q = floor(s / m) and the remainder
+ * r = s - q * m. The codeword is q ones, a zero, and then the remainder:
+ *
+ *   r <  cutoff:   r in b bits                  (short remainder)
+ *   r >= cutoff:   r + cutoff in b + 1 bits     (long remainder)
+ *
+ * For m = 5, we have b = 2, base = 8 and cutoff = 3:
+ *
+ *    s | q r | codeword | as a number | length | group
+ *   ---------------------------------------------------
+ *    0 | 0 0 |    0|00  |      0      |    3   |   0
+ *    1 | 0 1 |    0|01  |      1      |    3   |   0
+ *    2 | 0 2 |    0|10  |      2      |    3   |   0
+ *   ---------------------------------------------------
+ *    3 | 0 3 |    0|110 |      6      |    4   |   1
+ *    4 | 0 4 |    0|111 |      7      |    4   |   1
+ *    5 | 1 0 |   10|00  |      8      |    4   |   1
+ *    6 | 1 1 |   10|01  |      9      |    4   |   1
+ *    7 | 1 2 |   10|10  |     10      |    4   |   1
+ *   ---------------------------------------------------
+ *    8 | 1 3 |   10|110 |     22      |    5   |   2
+ *    9 | 1 4 |   10|111 |     23      |    5   |   2
+ *   10 | 2 0 |  110|00  |     24      |    5   |   2
+ *   11 | 2 1 |  110|01  |     25      |    5   |   2
+ *   12 | 2 2 |  110|10  |     26      |    5   |   2
+ *   ---------------------------------------------------
+ *   13 | 2 3 |  110|110 |     54      |    6   |   3
+ *
+ * This needs a division, a comparison with cutoff, and some bit twiddling to
+ * put the two parts together. The next steps get rid of most of this work.
+ *
+ *
+ * 2. Groups of equal length
+ *
+ * Put all symbols with the same codeword length into a group. The table shows
+ * that group 0 has cutoff symbols and every other group has m symbols. The
+ * codewords of group g have b + 1 + g bits. Within a group, the codewords count
+ * up by one, just like the symbols.
+ *
+ * This is true for every m. Group 0 holds the short remainders of q = 0. Every
+ * other group g holds the long remainders of q = g - 1, followed by the short
+ * remainders of q = g. These have the same length: the unary part gets one bit
+ * longer, the remainder one bit shorter. The counting also goes on from the
+ * long to the short remainders. The last long remainder is all ones, so adding
+ * one carries into the unary part:
+ *
+ *   s = 4:  0|111    + 1  =    s = 5:  10|00
+ *
+ *
+ * 3. One offset per group
+ *
+ * Within a group, the symbol and the codeword both go up by one. So their
+ * difference is the same for the whole group:
+ *
+ *   codeword = s + offsets[g]
+ *
+ *   group 0:   s =  0..2     codeword =  0..2     offset =  0
+ *   group 1:   s =  3..7     codeword =  6..10    offset =  3
+ *   group 2:   s =  8..12    codeword = 22..26    offset = 14
+ *
+ * To get the offset, look at the first symbol of the group. Group 0 starts with
+ * symbol 0 and codeword 0, so its offset is 0. Before group g >= 1 there are
+ * group 0 and g - 1 groups of m symbols:
+ *
+ *   first symbol  =  cutoff + (g - 1) * m
+ *
+ * This symbol has q = g - 1 and r = cutoff, which is a long remainder, see
+ * step 1. So its codeword is g - 1 ones, a zero, and 2 * cutoff in b + 1 bits.
+ * The zero and the remainder take b + 2 bits, so the ones are shifted up by
+ * b + 2. With cutoff = (2 << b) - m, most of it cancels out:
+ *
+ *   first codeword = (((1 << (g - 1)) - 1) << (b + 2)) + 2 * cutoff
+ *                  = (1 << (b + g + 1)) - (1 << (b + 2)) + 2 * cutoff
+ *                  = (1 << (b + g + 1)) - (1 << (b + 2)) + (4 << b) - 2 * m
+ *                  = (1 << (b + g + 1)) - 2 * m
+ *
+ *   offsets[g] = first codeword - first symbol
+ *              = (1 << (b + g + 1)) - 2 * m - (cutoff + (g - 1) * m)
+ *              = (1 << (b + g + 1)) - 2 * m - ((2 << b) - m + (g - 1) * m)
+ *              = (2 << (b + g)) - (2 << b) - g * m   // base = 2 << b
+ *              = (base << g) - base - g * m
+ *
+ * For g = 0 this gives 0, so group 0 needs no special case. For 32-bit
+ * codewords, base << g is 2^32 and wraps around to 0. The offset is still
+ * right, as the subtraction wraps around as well.
+ *
+ *
+ * 4. Finding the group
+ *
+ * If all groups had m symbols, the group would be floor(s / m). Only group 0 is
+ * too short, by m - cutoff symbols. Adding them to s fills up group 0:
+ *
+ *   g = floor((s + m - cutoff) / m)
+ *
+ * For m = 5, m - cutoff is 2, and every group now starts at a multiple of 5:
+ *
+ *   s       0  1  2 |  3  4  5  6  7 |  8  9 10 11 12 | 13
+ *   s + 2   2  3  4 |  5  6  7  8  9 | 10 11 12 13 14 | 15
+ *   g       0  0  0 |  1  1  1  1  1 |  2  2  2  2  2 |  3
+ *
+ *
+ * 5. Rice codes
+ *
+ * If m is a power of two, the code is called a Rice code. Then cutoff = m, so
+ * there are no long remainders and all groups have m symbols. Nothing has to be
+ * added to s, the group is the quotient, and a shift does the division:
+ *
+ *   g = floor(s / m) = s >> b
+ *
+ * The offsets are the same as in step 3. The first symbol of group g is g * m,
+ * so q = g and r = 0. Its codeword is g ones, a zero, and the remainder 0 in
+ * b bits. As 1 << (b + 1) = 2 * m, this gives the same first codeword:
+ *
+ *   first codeword = (((1 << g) - 1) << (b + 1)) + 0         // r = 0
+ *                  = (1 << (b + g + 1)) - (1 << (b + 1))
+ *                  = (1 << (b + g + 1)) - 2 * m
+ *
+ *
+ * 6. Golomb Zero and Golomb Multi
+ *
+ * Golomb Multi encodes the mapped value v as the symbol s = v. Golomb Zero
+ * keeps symbol 0 free to mark an outlier, so it encodes v as s = v + 1. The
+ * callers of golomb_codeword() add the 1.
+ *
+ * The codeword of symbol 0 is b + 1 zero bits. For an outlier, encode_mapped()
+ * writes them together with the unencoded value, in b + 1 + n_bits bits.
+ *
+ *
+ * 7. Dividing with a multiplication
+ *
+ * On the GR712RC, a division takes 35 cycles and a multiplication 4. So instead
+ * of dividing by m, we multiply by 1 / m. An integer cannot hold 1 / m, so
+ * scale it up by N = 2^32 and the product down again. With d = s + m - cutoff
+ * from step 4:
+ *
+ *   d / m = d * (N / m) / N
+ *
+ * Dividing by N is free. It takes the high word of the 64-bit product, which
+ * umul on SPARC V8 stores in the Y register.
+ *
+ * N / m is not a whole number (unless it is a Rice code, which does not need
+ * it). So we use the nearest integer R, called recip in the code. Its rounding
+ * error is e:
+ *
+ *   R = N / m + e,   |e| <= 1/2
+ *
+ * For m = 5, N / m = 858993459.2, so R = 858993459 and e = -0.2. With R instead
+ * of N / m, the result is off by d * e / N:
+ *
+ *   d * R / N = d * (N / m + e) / N = d / m + d * e / N
+ *
+ * When does rounding this down still give the group g = floor(d / m)? Let j be
+ * the remainder of d / m, so d = g * m + j with 0 <= j <= m - 1. Then
+ *
+ *   d * R / N = g + j / m + d * e / N
+ *
+ * As g is a whole number, rounding down gives g exactly if
+ *
+ *   0 <= j / m + d * e / N < 1
+ *
+ * R rounded up (e > 0): nothing is negative, so only the upper limit matters.
+ * The worst case is the largest remainder j = m - 1, with j / m = 1 - 1/m:
+ *
+ *   1 - 1/m + d * e / N < 1     <=>     d * e / N < 1/m
+ *
+ * R rounded down (e < 0): now d * e / N is negative. For j = 0, the sum is
+ * below 0 and we always get the group below. So we use d + 1 instead of d
+ * (round = 1 in the code). This turns j into j + 1:
+ *
+ *   0 <= (j + 1) / m + (d + 1) * e / N < 1
+ *
+ * The upper limit always holds, as (j + 1) / m is at most 1 and e is negative.
+ * For the lower limit, the worst case is j = 0:
+ *
+ *   0 <= 1/m - (d + 1) * |e| / N     <=>     (d + 1) * |e| / N <= 1/m
+ *
+ * So both cases are right if (d + 1) * |e| / N < 1/m. This is always true. The
+ * symbol s is at most 2^16 and m - cutoff at most 2^16 - 2, so d + 1 < 2^17.
+ * With |e| <= 1/2 and m < 2^16:
+ *
+ *   (d + 1) * |e| / N  <  2^17 * 1/2 / 2^32  =  1 / 2^16  <  1/m
+ *
+ * This needs |e| <= 1/2. If we always rounded up, e could be almost 1. For
+ * m = 46508, e would be 0.9999, and symbol 65535 would get group 2 instead
+ * of 1.
+ *
+ * How does golomb_init() find the nearest integer? N does not fit into 32 bits,
+ * but N - 1 = UINT32_MAX does. Dividing it by m gives a quotient k and a
+ * remainder. Adding 1 to the remainder turns N - 1 into N:
+ *
+ *   N - 1 = k * m + UINT32_MAX % m          // k = UINT32_MAX / m in C
+ *   N     = k * m + rem                     // rem = UINT32_MAX % m + 1
+ *   N / m = k + rem / m                     // 0 < rem / m <= 1
+ *
+ * So N / m lies between k and k + 1. Rounded up, it is recip_up = k + 1, and
+ * rounded down, it is recip_up - 1. The error e = R - N / m of the two is
+ * 1 - rem / m and -rem / m. We take the one with |e| <= 1/2:
+ *
+ *   rem / m >= 1/2:   R = recip_up,       e = 1 - rem / m,   round = 0
+ *   rem / m <  1/2:   R = recip_up - 1,   e = -rem / m,      round = 1
+ *
+ * The code checks 2 * rem >= m, which is the same without a fraction.
+ *
+ * For m = 5, rem / m = 0.2, so R is rounded down and round = 1. Without round,
+ * s = 3 (d = 5) would give 5 * R / N = 0.9999999998, which is group 0 instead
+ * of 1.
  */
 
 #include <stddef.h>
@@ -32,16 +266,117 @@ enum {
 
 
 struct cmp_encoder {
+	/*
+	 * Codeword minus symbol for each Golomb group, see golomb_init(). The array is
+	 * not in the struct, so that a copy of the struct stays small.
+	 */
+	const uint32_t *offsets;
 	enum cmp_encoder_type encoder_type;   /* Algorithm used for encoding samples */
 	uint32_t g_par;                       /* Golomb parameter */
 	uint32_t g_par_log2;                  /* Precomputed log2(g_par) for performance */
 	uint32_t outlier;                     /* Threshold value for encoding outliers */
 	uint32_t n_bits;                      /* Number of bits to encode */
 	enum cmp_preprocessing preprocessing; /* Preprocessing method */
-	uint32_t recip;                       /* Multiplier used instead of dividing by g_par */
+	uint32_t group_bias;                  /* Added before the non-Rice group division */
+	uint32_t recip;                       /* 2^32 / g_par rounded to nearest (non-Rice) */
 	uint32_t pair_limit;                  /* Smaller values have codewords of <= 16 bits */
 	uint32_t sample_weight;               /* CMP_MAX_MODEL_RATE - model_rate (MODEL) */
 };
+
+
+static uint32_t golomb_init(struct cmp_encoder *enc, uint32_t offsets[CMP_GOLOMB_MAX_CODEWORD_BITS],
+			    uint32_t g_par, uint32_t outlier)
+{
+	uint32_t base, g;
+
+	uint32_t const m = g_par;
+	uint32_t const b = ilog2(m);
+
+	if (g_par < CMP_MIN_GOLOMB_PAR || g_par > CMP_MAX_GOLOMB_PAR)
+		return CMP_ERROR(PARAMS_INVALID);
+
+	base = 2U << b; /* cutoff + m */
+	enc->g_par = m;
+	enc->g_par_log2 = b;
+
+	if (is_power_of_two(m)) {
+		/* Step 5: Rice codes get the group with a shift, these are not used */
+		enc->recip = 0;
+		enc->group_bias = 0;
+	} else {
+		/* Step 7: R = N / m rounded to nearest */
+		uint32_t const recip_up = (UINT32_MAX / m) + 1; /* = ceil(N / m) */
+		uint32_t const rem = (UINT32_MAX % m) + 1;      /* N / m = recip_up - 1 + rem / m */
+		uint32_t round;
+
+		if (2 * rem >= m) {
+			/* Round up */
+			enc->recip = recip_up;
+			round = 0;
+		} else {
+			/* Round down, and add 1 to d to correct for the too small R */
+			enc->recip = recip_up - 1;
+			round = 1;
+		}
+
+		/* Steps 4 and 7: m - cutoff and round */
+		enc->group_bias = (2U * m) - base + round;
+	}
+
+	/* Step 3: codeword minus symbol for each group */
+	for (g = 0; g < CMP_GOLOMB_MAX_CODEWORD_BITS - b; g++)
+		offsets[g] = (base << g) - base - (g * m);
+	enc->offsets = offsets;
+
+	if (enc->encoder_type == CMP_ENCODER_GOLOMB_ZERO)
+		outlier = golomb_optimal_outlier_zero(m, enc->n_bits);
+
+	/* ensure we do not Golomb-encode too large values */
+	enc->outlier = min_u32(outlier, golomb_upper_bound(m, enc->encoder_type, enc->n_bits));
+	if (enc->outlier == 0)
+		return CMP_ERROR(PARAMS_INVALID);
+
+	enc->pair_limit = golomb_pair_limit(enc->encoder_type, m, enc->outlier);
+
+	return CMP_ERROR(NO_ERROR);
+}
+
+
+/**
+ * @brief Forms a codeword according to the Golomb code
+ *
+ * See the comment at the top of this file for how this works.
+ *
+ * @param enc		initialised Golomb encoder
+ * @param symbol	symbol to encode
+ * @param rice		non-zero if the Golomb parameter is a power of two
+ * @param cw		pointer where the codeword is stored
+ *
+ * @returns the length of the codeword in bits
+ */
+
+static __inline unsigned int golomb_codeword(const struct cmp_encoder *enc, uint32_t symbol,
+					     int rice, uint32_t *cw)
+{
+	uint32_t const b = enc->g_par_log2;
+	uint32_t g;
+
+	if (rice) {
+		/* Step 5: the group is the quotient. */
+		g = symbol >> b;
+	} else {
+		uint32_t const d = symbol + enc->group_bias;
+
+		/* Step 7: divide by m with a multiplication. */
+		g = (uint32_t)(((uint64_t)d * enc->recip) >> 32);
+	}
+
+	/* Step 3: one offset per group */
+	*cw = symbol + enc->offsets[g];
+
+	/* Step 2: group g has b + 1 + g bits. */
+	return b + 1 + g;
+}
 
 
 /* Number of bits of the values that the encoder gets */
@@ -61,8 +396,13 @@ static unsigned int encoder_value_bits(const struct cmp_setup *setup, enum cmp_t
 }
 
 
-static uint32_t cmp_encoder_init(struct cmp_encoder *enc, struct cmp_setup *s, enum cmp_type dtype)
+/* The caller provides the memory for offsets, which must live as long as enc. */
+static uint32_t cmp_encoder_init(struct cmp_encoder *enc,
+				 uint32_t offsets[CMP_GOLOMB_MAX_CODEWORD_BITS],
+				 struct cmp_setup *s, enum cmp_type dtype)
 {
+	uint32_t ret;
+
 	if (!enc)
 		return CMP_ERROR(INT_ENCODER);
 	memset(enc, 0, sizeof(*enc));
@@ -81,25 +421,9 @@ static uint32_t cmp_encoder_init(struct cmp_encoder *enc, struct cmp_setup *s, e
 
 	case CMP_ENCODER_GOLOMB_ZERO:
 	case CMP_ENCODER_GOLOMB_MULTI:
-		if (s->encoder_param < CMP_MIN_GOLOMB_PAR || s->encoder_param > CMP_MAX_GOLOMB_PAR)
-			return CMP_ERROR(PARAMS_INVALID);
-		enc->g_par = s->encoder_param;
-		enc->g_par_log2 = ilog2(enc->g_par);
-		enc->recip = UINT32_MAX / enc->g_par + 1;
-
-		if (enc->encoder_type == CMP_ENCODER_GOLOMB_ZERO)
-			enc->outlier = golomb_optimal_outlier_zero(enc->g_par, enc->n_bits);
-		else
-			enc->outlier = s->outlier;
-
-		/* ensure we do not Golomb-encode too large values */
-		enc->outlier =
-			min_u32(enc->outlier,
-				golomb_upper_bound(enc->g_par, enc->encoder_type, enc->n_bits));
-		if (enc->outlier == 0)
-			return CMP_ERROR(PARAMS_INVALID);
-
-		enc->pair_limit = golomb_pair_limit(enc->encoder_type, enc->g_par, enc->outlier);
+		ret = golomb_init(enc, offsets, s->encoder_param, s->outlier);
+		if (cmp_is_error_int(ret))
+			return ret;
 		break;
 
 	default:
@@ -116,13 +440,14 @@ uint32_t cmp_encoder_params_check(enum cmp_encoder_type encoder_type, uint32_t e
 				  uint32_t outlier)
 {
 	struct cmp_encoder enc_dummy;
+	uint32_t offsets[CMP_GOLOMB_MAX_CODEWORD_BITS];
 	struct cmp_setup setup = { 0 };
 
 	setup.preprocessing = CMP_PREPROCESS_NONE;
 	setup.encoder_type = encoder_type;
 	setup.encoder_param = encoder_param;
 	setup.outlier = outlier;
-	return cmp_encoder_init(&enc_dummy, &setup, CMP_I16);
+	return cmp_encoder_init(&enc_dummy, offsets, &setup, CMP_I16);
 }
 
 
@@ -155,60 +480,6 @@ static uint32_t map_to_unsigned(int32_t value, unsigned int n_bits)
 	 */
 	value = sign_extend(value, n_bits);
 	return (((uint32_t)value << 1) ^ (uint32_t)(value >> ((n_bits - 1) & reg_mask)));
-}
-
-
-/**
- * @brief Forms a codeword according to the Golomb code
- *
- * @param enc		initialised Golomb encoder
- * @param value		value to be encoded, must be smaller than
- *			golomb_upper_bound()
- * @param rice		non-zero if the Golomb parameter is a power of two
- * @param cw		pointer where the codeword is stored
- *
- * @returns the length of the codeword in bits
- */
-
-static __inline unsigned int golomb_codeword(const struct cmp_encoder *enc, uint32_t value,
-					     int rice, uint32_t *cw)
-{
-	uint32_t const cutoff = (2U << enc->g_par_log2) - enc->g_par; /* members in group 0 */
-
-	if (rice) {
-		uint32_t const quotient = value >> enc->g_par_log2;
-		uint32_t const remainder = value & (enc->g_par - 1);
-		uint32_t const rice_base = enc->g_par << 1;
-		uint32_t const prefix = (rice_base << quotient) - rice_base;
-
-		*cw = prefix | remainder;
-		return quotient + enc->g_par_log2 + 1;
-	}
-	if (value < cutoff) { /* group 0 */
-		*cw = value;
-		return enc->g_par_log2 + 1;
-	} else { /* other groups */
-		uint32_t const reg_mask = bitsizeof(value) - 1;
-		/*
-		 * Instead of dividing the offset (value - cutoff) by g_par,
-		 * multiply it by the precomputed reciprocal. The reciprocal is
-		 * scaled by 2^32, so take the high 32 bits of the product. On
-		 * the GR712RC, the multiply leaves those bits in the Y register.
-		 */
-		uint32_t const group_num =
-			(uint32_t)(((uint64_t)(value - cutoff) * enc->recip) >> 32);
-		uint32_t const remainder = value - cutoff - (group_num * enc->g_par);
-		uint32_t const unary_code = (1U << (group_num & reg_mask)) - 1;
-		uint32_t const base_codeword = cutoff << 1;
-		uint32_t len = enc->g_par_log2 + 1;
-		uint32_t codeword = unary_code << ((len + 1) & reg_mask);
-
-		codeword += base_codeword + remainder;
-		len += 1 + group_num; /* length of the codeword */
-
-		*cw = codeword;
-		return len;
-	}
 }
 
 
@@ -246,6 +517,7 @@ static ALWAYS_INLINE void encode_mapped(const struct cmp_encoder *enc, uint32_t 
 		 */
 		compile_time_assert(CMP_MAX_BITS_ZERO_ESCAPE <= 32, zero_escape_too_large);
 		add_bits32(bs, mapped, enc->g_par_log2 + 1 + enc->n_bits, checked);
+
 	} else {
 		/*
 		 * Multi-escape:
@@ -481,12 +753,13 @@ uint32_t cmp_encode(struct cmp_setup *s, const struct sample_desc *src, void *wo
 		    struct bitstream_writer *bs)
 {
 	struct cmp_encoder enc;
+	uint32_t offsets[CMP_GOLOMB_MAX_CODEWORD_BITS];
 	struct sample_desc values = *src;
 	uint16_t *model = s->preprocessing == CMP_PREPROCESS_MODEL ? work_buf : NULL;
 	uint32_t i;
 	uint32_t ret;
 
-	ret = cmp_encoder_init(&enc, s, src->dtype);
+	ret = cmp_encoder_init(&enc, offsets, s, src->dtype);
 	if (cmp_is_error_int(ret))
 		return ret;
 
