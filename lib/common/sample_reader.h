@@ -121,6 +121,47 @@ static __inline uint16_t sample_read_u16(const struct sample_desc *desc, uint32_
 }
 
 
+/**
+ * @brief Reads a pair of consecutive samples
+ *
+ * For CMP_I16_IN_I32, *a and *b are the whole 32-bit words.
+ *
+ * @param src	pointer to the first sample of the pair, which must be
+ *		followed by the second one
+ * @param dtype	sample layout of the data at src
+ * @param a	pointer where the first sample is stored
+ * @param b	pointer where the second sample is stored
+ *
+ * @return the number of bytes of the pair, by which to advance src
+ */
+
+static __inline uint32_t sample_read_pair(const void *src, enum cmp_type dtype, uint32_t *a,
+					  uint32_t *b)
+{
+	switch (dtype) {
+	case CMP_I16_IN_I32:
+		*a = ((const uint32_t *)src)[0];
+		*b = ((const uint32_t *)src)[1];
+		return 2 * sizeof(uint32_t);
+	case CMP_RAW12: {
+		/* two 12-bit samples in a three-byte group */
+		const uint8_t *bytes = src;
+		uint32_t const middle = bytes[1];
+
+		*a = bytes[0] | ((middle & 0xFU) << 8);
+		*b = (middle >> 4) | ((uint32_t)bytes[2] << 4);
+		return 3;
+	}
+	case CMP_I16:
+	case CMP_U16:
+	default:
+		*a = ((const uint16_t *)src)[0];
+		*b = ((const uint16_t *)src)[1];
+		return 2 * sizeof(uint16_t);
+	}
+}
+
+
 static __inline uint32_t get_eff_bit_depth(const struct sample_desc *desc)
 {
 	switch (desc->dtype) {

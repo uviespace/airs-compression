@@ -231,6 +231,74 @@ static void encode_mapped(const struct cmp_encoder *enc, uint32_t mapped,
 }
 
 
+/*
+ * Encode whole blocks as long as the destination has room for them.
+ * Returns the number of values encoded. MODEL updates the model of the
+ * encoded values in place.
+ */
+static uint32_t encode_pairs(const struct cmp_encoder *enc, const struct sample_desc *values,
+			     uint16_t *model, struct bitstream_writer *bs)
+{
+	enum {
+		BLOCK_VALUES = 64,
+		/* Worst case of a block: every value written as the longest escape */
+		BLOCK_MAX_BITS = BLOCK_VALUES * CMP_MAX_BITS_PER_SAMPLE
+	};
+
+	unsigned int const n_bits = values->dtype == CMP_RAW12 ? 12 : 16;
+	const uint8_t *src = values->data;
+
+	uint32_t last = 0; /* DIFF starts with a predictor of zero. */
+	uint32_t i = 0;
+
+	if (enc->encoder_type == CMP_ENCODER_UNCOMPRESSED)
+		return 0;
+
+	while (values->num_samples - i >= BLOCK_VALUES &&
+	       bitstream_can_add_unchecked(bs, BLOCK_MAX_BITS)) {
+		uint32_t j;
+
+		for (j = 0; j < BLOCK_VALUES; j += 2) {
+			uint32_t a, b, x, y;
+
+			src += sample_read_pair(src, values->dtype, &a, &b);
+			switch (enc->preprocessing) {
+			case CMP_PREPROCESS_DIFF:
+				x = a - last;
+				y = b - a;
+				last = b;
+				break;
+			case CMP_PREPROCESS_MODEL:
+				x = a - model[0];
+				y = b - model[1];
+				model[0] = (uint16_t)update_model((int16_t)a, (int16_t)model[0],
+								  (int)enc->model_rate,
+								  values->dtype);
+				model[1] = (uint16_t)update_model((int16_t)b, (int16_t)model[1],
+								  (int)enc->model_rate,
+								  values->dtype);
+				model += 2;
+				break;
+			case CMP_PREPROCESS_NONE:
+			case CMP_PREPROCESS_IWT:
+			default:
+				x = a;
+				y = b;
+				break;
+			}
+
+			x = map_to_unsigned((int32_t)x, n_bits);
+			y = map_to_unsigned((int32_t)y, n_bits);
+
+			encode_mapped(enc, x, enc->encoder_type, bs);
+			encode_mapped(enc, y, enc->encoder_type, bs);
+		}
+		i += BLOCK_VALUES;
+	}
+	return i;
+}
+
+
 static void cmp_encoder_encode(const struct cmp_encoder *enc, int16_t value,
 			       struct bitstream_writer *bs)
 {
@@ -285,13 +353,13 @@ static void write_uncompressed(struct bitstream_writer *bs, const struct sample_
 }
 
 
+/* Encode the values from i on one by one with checked writes. */
 static void encode_singles(const struct cmp_encoder *enc, const struct sample_desc *values,
-			   uint16_t *model, struct bitstream_writer *bs)
+			   uint16_t *model, uint32_t i, struct bitstream_writer *bs)
 {
-	uint32_t i;
-	uint32_t previous = 0;
+	uint32_t previous = i > 0 ? sample_read_u16(values, i - 1) : 0;
 
-	for (i = 0; i < values->num_samples; i++) {
+	for (; i < values->num_samples; i++) {
 		uint32_t const sample = sample_read_u16(values, i);
 		uint32_t residual;
 
@@ -328,6 +396,7 @@ uint32_t cmp_encode(struct cmp_setup *s, const struct sample_desc *src, void *wo
 	struct cmp_encoder enc;
 	struct sample_desc values = *src;
 	uint16_t *model = s->preprocessing == CMP_PREPROCESS_MODEL ? work_buf : NULL;
+	uint32_t i;
 	uint32_t ret;
 
 	ret = cmp_encoder_init(&enc, s, src->dtype);
@@ -350,7 +419,8 @@ uint32_t cmp_encode(struct cmp_setup *s, const struct sample_desc *src, void *wo
 		values.dtype = CMP_I16;
 	}
 
-	encode_singles(&enc, &values, model, bs);
+	i = encode_pairs(&enc, &values, model, bs);
+	encode_singles(&enc, &values, model, i, bs);
 
 	return bitstream_flush(bs);
 }
