@@ -38,6 +38,7 @@ struct cmp_encoder {
 	uint32_t outlier;                     /* Threshold value for encoding outliers */
 	uint32_t n_bits;                      /* Number of bits to encode */
 	enum cmp_preprocessing preprocessing; /* Preprocessing method */
+	uint32_t recip;                       /* Multiplier used instead of dividing by g_par */
 	uint32_t model_rate;                  /* Model adaptation rate (MODEL) */
 };
 
@@ -83,6 +84,7 @@ static uint32_t cmp_encoder_init(struct cmp_encoder *enc, struct cmp_setup *s, e
 			return CMP_ERROR(PARAMS_INVALID);
 		enc->g_par = s->encoder_param;
 		enc->g_par_log2 = ilog2(enc->g_par);
+		enc->recip = UINT32_MAX / enc->g_par + 1;
 
 		if (enc->encoder_type == CMP_ENCODER_GOLOMB_ZERO)
 			enc->outlier = golomb_optimal_outlier_zero(enc->g_par, enc->n_bits);
@@ -184,7 +186,14 @@ static __inline unsigned int golomb_codeword(const struct cmp_encoder *enc, uint
 		return enc->g_par_log2 + 1;
 	} else { /* other groups */
 		uint32_t const reg_mask = bitsizeof(value) - 1;
-		uint32_t const group_num = (value - cutoff) / enc->g_par;
+		/*
+		 * Instead of dividing the offset (value - cutoff) by g_par,
+		 * multiply it by the precomputed reciprocal. The reciprocal is
+		 * scaled by 2^32, so take the high 32 bits of the product. On
+		 * the GR712RC, the multiply leaves those bits in the Y register.
+		 */
+		uint32_t const group_num =
+			(uint32_t)(((uint64_t)(value - cutoff) * enc->recip) >> 32);
 		uint32_t const remainder = value - cutoff - (group_num * enc->g_par);
 		uint32_t const unary_code = (1U << (group_num & reg_mask)) - 1;
 		uint32_t const base_codeword = cutoff << 1;
