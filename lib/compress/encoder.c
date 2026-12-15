@@ -490,12 +490,6 @@ uint32_t cmp_encode(struct cmp_setup *s, const struct sample_desc *src, void *wo
 	if (cmp_is_error_int(ret))
 		return ret;
 
-	if (s->preprocessing == CMP_PREPROCESS_NONE &&
-	    s->encoder_type == CMP_ENCODER_UNCOMPRESSED) {
-		write_uncompressed(bs, src);
-		return bitstream_flush(bs);
-	}
-
 	/*
 	 * Unlike DIFF and MODEL, the IWT needs all samples first. Compute the coefficients
 	 * into the work buffer and encode them without further preprocessing.
@@ -504,6 +498,12 @@ uint32_t cmp_encode(struct cmp_setup *s, const struct sample_desc *src, void *wo
 		iwt_multi_level_i16(src, work_buf);
 		values.data = work_buf;
 		values.dtype = CMP_I16;
+	}
+
+	if (s->encoder_type == CMP_ENCODER_UNCOMPRESSED &&
+	    (s->preprocessing == CMP_PREPROCESS_NONE || s->preprocessing == CMP_PREPROCESS_IWT)) {
+		write_uncompressed(bs, &values);
+		return bitstream_flush(bs);
 	}
 
 	i = encode_pairs(&enc, &values, model, bs);
