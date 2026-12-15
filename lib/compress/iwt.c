@@ -102,6 +102,13 @@ static __inline int16_t iwt_edge_even_coefficient(int16_t centre, int16_t odd_co
 static void iwt_single_level_i16(const int16_t *x, int16_t *y, size_t n, size_t s)
 {
 	size_t i;
+	/*
+	 * We use int32_t on purpose, even though the values fit in int16_t.
+	 * With int16_t the compiler converts them to 32 bits again on every
+	 * use, which made the IWT 2% to 4% slower on the GR712RC.
+	 */
+	int32_t even_sample_left, even_sample_right; /* x[i], x[i + 2 * s] */
+	int32_t odd_coef_left, odd_coef_right;       /* y[i - s], y[i + s] */
 
 	if (n == 0)
 		return;
@@ -120,21 +127,33 @@ static void iwt_single_level_i16(const int16_t *x, int16_t *y, size_t n, size_t 
 	}
 
 	/* Compute the first two coefficients outside the loop for performance */
-	y[s] = iwt_odd_coefficient(x[s], x[0], x[2 * s]);
-	y[0] = iwt_edge_even_coefficient(x[0], y[s]);
+	odd_coef_left = iwt_odd_coefficient(x[s], x[0], x[2 * s]);
+	y[s] = (int16_t)odd_coef_left;
+	y[0] = iwt_edge_even_coefficient(x[0], (int16_t)odd_coef_left);
 
 	/* Process the coefficients in the middle */
+	even_sample_left = x[2 * s];
 	for (i = 2 * s; i < n - (2 * s); i += 2 * s) {
-		y[i + s] = iwt_odd_coefficient(x[i + s], x[i], x[i + (2 * s)]);
-		y[i] = iwt_even_coefficient(x[i], y[i - s], y[i + s]);
+		even_sample_right = x[i + (2 * s)];
+		odd_coef_right = iwt_odd_coefficient(x[i + s], (int16_t)even_sample_left,
+						     (int16_t)even_sample_right);
+
+		y[i + s] = (int16_t)odd_coef_right;
+		y[i] = iwt_even_coefficient((int16_t)even_sample_left, (int16_t)odd_coef_left,
+					    (int16_t)odd_coef_right);
+
+		odd_coef_left = odd_coef_right;
+		even_sample_left = even_sample_right;
 	}
 
 	/* Compute the last coefficient(s) outside the loop for performance */
 	if (i < n - s) { /* two elements over? */
-		y[i + s] = iwt_last_odd_coefficient(x[i + s], x[i]);
-		y[i] = iwt_even_coefficient(x[i], y[i - s], y[i + s]);
+		odd_coef_right = iwt_last_odd_coefficient(x[i + s], (int16_t)even_sample_left);
+		y[i + s] = (int16_t)odd_coef_right;
+		y[i] = iwt_even_coefficient((int16_t)even_sample_left, (int16_t)odd_coef_left,
+					    (int16_t)odd_coef_right);
 	} else {
-		y[i] = iwt_edge_even_coefficient(x[i], y[i - s]);
+		y[i] = iwt_edge_even_coefficient((int16_t)even_sample_left, (int16_t)odd_coef_left);
 	}
 }
 
