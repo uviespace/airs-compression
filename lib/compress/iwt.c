@@ -13,6 +13,7 @@
 #include "iwt.h"
 #include "../cmp.h"
 #include "../common/sample_reader.h"
+#include "../common/compiler.h"
 #include "../common/bithacks.h"
 
 
@@ -79,14 +80,12 @@ static __inline int16_t iwt_edge_even_coefficient(int16_t centre, int16_t odd_co
 }
 
 
-/* ====== Integer Wavelet Transform (IWT) Processing ====== */
 /**
- * @brief Perform single level integer wavelet transform (IWT) for int16_t data
+ * @brief Perform single level integer wavelet transform (IWT)
  *
- * @param x	pointer to the input data
- * @param y	pointer to the output coefficients buffer (can be the same as x
- *		for in-place calculation)
- * @param n	total number of int16_t samples in input and output buffer
+ * @param x	pointer to the sample descriptor of the input data
+ * @param y	pointer to the output coefficients buffer (can be the same as
+ *		x->data for in-place calculation)
  * @param s	stride; spacing between elements processed; must be > 0
  *		(starts at 1, doubles each level in multi-level decomposition)
  *
@@ -96,12 +95,12 @@ static __inline int16_t iwt_edge_even_coefficient(int16_t centre, int16_t odd_co
  * Coefficient Arrangement:
  * - detail (high frequency) coefficients are stored on odd indexes
  * - approximation (low frequency) coefficients are stored on even indexes
- *
  */
 
-static void iwt_single_level_i16(const int16_t *x, int16_t *y, size_t n, size_t s)
+static ALWAYS_INLINE void iwt_level(const struct sample_desc *x, int16_t *y, uint32_t s)
 {
-	size_t i;
+	uint32_t const n = x->num_samples;
+	uint32_t i;
 	/*
 	 * We use int32_t on purpose, even though the values fit in int16_t.
 	 * With int16_t the compiler converts them to 32 bits again on every
@@ -115,27 +114,29 @@ static void iwt_single_level_i16(const int16_t *x, int16_t *y, size_t n, size_t 
 
 	/* Only one element: the output equals the input */
 	if (s >= n) {
-		y[0] = x[0];
+		y[0] = sample_read_i16(x, 0);
 		return;
 	}
 
 	/* Two elements to process, handle as a special case */
 	if (2 * s >= n) {
-		y[s] = iwt_last_odd_coefficient(x[s], x[0]);
-		y[0] = iwt_edge_even_coefficient(x[0], y[s]);
+		y[s] = iwt_last_odd_coefficient(sample_read_i16(x, s), sample_read_i16(x, 0));
+		y[0] = iwt_edge_even_coefficient(sample_read_i16(x, 0), y[s]);
 		return;
 	}
 
 	/* Compute the first two coefficients outside the loop for performance */
-	odd_coef_left = iwt_odd_coefficient(x[s], x[0], x[2 * s]);
+	odd_coef_left = iwt_odd_coefficient(sample_read_i16(x, s), sample_read_i16(x, 0),
+					    sample_read_i16(x, 2 * s));
 	y[s] = (int16_t)odd_coef_left;
-	y[0] = iwt_edge_even_coefficient(x[0], (int16_t)odd_coef_left);
+	y[0] = iwt_edge_even_coefficient(sample_read_i16(x, 0), (int16_t)odd_coef_left);
 
 	/* Process the coefficients in the middle */
-	even_sample_left = x[2 * s];
+	even_sample_left = sample_read_i16(x, 2 * s);
 	for (i = 2 * s; i < n - (2 * s); i += 2 * s) {
-		even_sample_right = x[i + (2 * s)];
-		odd_coef_right = iwt_odd_coefficient(x[i + s], (int16_t)even_sample_left,
+		even_sample_right = sample_read_i16(x, i + (2 * s));
+		odd_coef_right = iwt_odd_coefficient(sample_read_i16(x, i + s),
+						     (int16_t)even_sample_left,
 						     (int16_t)even_sample_right);
 
 		y[i + s] = (int16_t)odd_coef_right;
@@ -148,7 +149,8 @@ static void iwt_single_level_i16(const int16_t *x, int16_t *y, size_t n, size_t 
 
 	/* Compute the last coefficient(s) outside the loop for performance */
 	if (i < n - s) { /* two elements over? */
-		odd_coef_right = iwt_last_odd_coefficient(x[i + s], (int16_t)even_sample_left);
+		odd_coef_right = iwt_last_odd_coefficient(sample_read_i16(x, i + s),
+							  (int16_t)even_sample_left);
 		y[i + s] = (int16_t)odd_coef_right;
 		y[i] = iwt_even_coefficient((int16_t)even_sample_left, (int16_t)odd_coef_left,
 					    (int16_t)odd_coef_right);
@@ -158,11 +160,26 @@ static void iwt_single_level_i16(const int16_t *x, int16_t *y, size_t n, size_t 
 }
 
 
+/*
+ * One level of contiguous int16_t samples. The layout of the descriptor is
+ * the constant CMP_I16, so the compiler keeps only the code for it.
+ */
+static void iwt_single_level_i16(const int16_t *x, int16_t *y, uint32_t n, uint32_t s)
+{
+	struct sample_desc in;
+
+	in.data = x;
+	in.num_samples = n;
+	in.dtype = CMP_I16;
+	iwt_level(&in, y, s);
+}
+
+
 void iwt_multi_level_i16(const struct sample_desc *src_desc, int16_t *output)
 {
-	size_t const num_samples = src_desc->num_samples;
+	uint32_t const num_samples = src_desc->num_samples;
 	const int16_t *input;
-	size_t stride;
+	uint32_t stride;
 	uint32_t i;
 
 	if (num_samples == 1) {
