@@ -85,7 +85,7 @@ static __inline int16_t iwt_edge_even_coefficient(int16_t centre, int16_t odd_co
  *
  * @param x	pointer to the sample descriptor of the input data
  * @param y	pointer to the output coefficients buffer (can be the same as
- *		x->data for in-place calculation)
+ *		x->data for in-place calculation if x->dtype is CMP_I16)
  * @param s	stride; spacing between elements processed; must be > 0
  *		(starts at 1, doubles each level in multi-level decomposition)
  *
@@ -161,8 +161,8 @@ static ALWAYS_INLINE void iwt_level(const struct sample_desc *x, int16_t *y, uin
 
 
 /*
- * One level of contiguous int16_t samples. The layout of the descriptor is
- * the constant CMP_I16, so the compiler keeps only the code for it.
+ * One level of contiguous int16_t samples: the first level of I16 and U16
+ * data, and all later levels
  */
 static void iwt_single_level_i16(const int16_t *x, int16_t *y, uint32_t n, uint32_t s)
 {
@@ -175,39 +175,50 @@ static void iwt_single_level_i16(const int16_t *x, int16_t *y, uint32_t n, uint3
 }
 
 
+/* The first level of I16-in-I32 data, read from the source */
+static void iwt_first_level_i16_in_i32(const struct sample_desc *src, int16_t *y)
+{
+	struct sample_desc in = *src;
+
+	in.dtype = CMP_I16_IN_I32; /* the same data type, but now a constant */
+	iwt_level(&in, y, 1);
+}
+
+
+/* The first level of RAW12 data, read from the source */
+static void iwt_first_level_raw12(const struct sample_desc *src, int16_t *y)
+{
+	struct sample_desc in = *src;
+
+	in.dtype = CMP_RAW12; /* the same data type, but now a constant */
+	iwt_level(&in, y, 1);
+}
+
+
 void iwt_multi_level_i16(const struct sample_desc *src_desc, int16_t *output)
 {
 	uint32_t const num_samples = src_desc->num_samples;
-	const int16_t *input;
 	uint32_t stride;
-	uint32_t i;
 
-	if (num_samples == 1) {
-		output[0] = sample_read_i16(src_desc, 0);
-		return;
-	}
-
+	/*
+	 * The first level reads the samples in the data type of the source and
+	 * writes the coefficients to the output as int16_t.
+	 */
 	switch (src_desc->dtype) {
+	case CMP_I16_IN_I32:
+		iwt_first_level_i16_in_i32(src_desc, output);
+		break;
+	case CMP_RAW12:
+		iwt_first_level_raw12(src_desc, output);
+		break;
 	case CMP_I16:
 	case CMP_U16:
-		input = src_desc->data;
-		break;
-	case CMP_I16_IN_I32:
-	case CMP_RAW12:
 	default:
-		/*
-		 * For non-contiguous 16-bit samples, extract them into a
-		 * contiguous array before applying the transform.
-		 */
-		for (i = 0; i < num_samples; i++)
-			output[i] = sample_read_i16(src_desc, i);
-		input = output;
+		iwt_single_level_i16(src_desc->data, output, num_samples, 1);
 		break;
 	}
 
-
-	for (stride = 1; stride < num_samples; stride <<= 1) {
-		iwt_single_level_i16(input, output, num_samples, stride);
-		input = output;
-	}
+	/* All other levels work in place on the int16_t values in the output. */
+	for (stride = 2; stride < num_samples; stride <<= 1)
+		iwt_single_level_i16(output, output, num_samples, stride);
 }

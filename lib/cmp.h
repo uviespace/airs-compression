@@ -240,7 +240,8 @@ uint32_t cmp_cal_work_buf_size(const struct cmp_params *params, uint32_t src_siz
  *
  * @warning The caller is responsible for managing the memory of the working
  *	buffer. It must remain valid for the entire lifetime of the context, as
- *	the library only stores a pointer to it.
+ *	the library only stores a pointer to it. It must not overlap the source
+ *	data.
  *
  * @returns an error code, which can be checked using cmp_is_error()
  * @ingroup context
