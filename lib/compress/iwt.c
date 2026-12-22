@@ -100,14 +100,15 @@ static __inline int16_t iwt_edge_even_coefficient(int16_t centre, int16_t odd_co
 static ALWAYS_INLINE void iwt_level(const struct sample_desc *x, int16_t *y, uint32_t s)
 {
 	uint32_t const n = x->num_samples;
+	const uint8_t *group; /* RAW12: the 3 bytes that hold x[i] and x[i + 1] */
 	uint32_t i;
 	/*
 	 * We use int32_t on purpose, even though the values fit in int16_t.
 	 * With int16_t the compiler converts them to 32 bits again on every
 	 * use, which made the IWT 2% to 4% slower on the GR712RC.
 	 */
-	int32_t even_sample_left, even_sample_right; /* x[i], x[i + 2 * s] */
-	int32_t odd_coef_left, odd_coef_right;       /* y[i - s], y[i + s] */
+	int32_t even_sample_left, odd_sample, even_sample_right; /* x[i], x[i + s], x[i + 2 * s] */
+	int32_t odd_coef_left, odd_coef_right;                   /* y[i - s], y[i + s] */
 
 	if (n == 0)
 		return;
@@ -133,10 +134,22 @@ static ALWAYS_INLINE void iwt_level(const struct sample_desc *x, int16_t *y, uin
 
 	/* Process the coefficients in the middle */
 	even_sample_left = sample_read_i16(x, 2 * s);
+	group = (const uint8_t *)x->data + 3; /* skip x[0] and x[1] */
 	for (i = 2 * s; i < n - (2 * s); i += 2 * s) {
-		even_sample_right = sample_read_i16(x, i + (2 * s));
-		odd_coef_right = iwt_odd_coefficient(sample_read_i16(x, i + s),
-						     (int16_t)even_sample_left,
+		if (x->dtype == CMP_RAW12 && s == 1) {
+			/*
+			 * As i is even, x[i + 1] is always the second sample of its group and
+			 * x[i + 2] the first one of the next group. sample_read_i16() would
+			 * calculate the position from the index for every sample.
+			 */
+			odd_sample = (group[1] >> 4) | (group[2] << 4);
+			even_sample_right = group[3] | ((group[4] & 0xF) << 8);
+			group += 3;
+		} else {
+			odd_sample = sample_read_i16(x, i + s);
+			even_sample_right = sample_read_i16(x, i + (2 * s));
+		}
+		odd_coef_right = iwt_odd_coefficient((int16_t)odd_sample, (int16_t)even_sample_left,
 						     (int16_t)even_sample_right);
 
 		y[i + s] = (int16_t)odd_coef_right;
