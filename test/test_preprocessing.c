@@ -128,6 +128,12 @@ const int16_t t_exp_iwt1[1] = { 42 };
 const int32_t t_iwt2[2] = { -23809, 23901 };
 const int16_t t_exp_iwt2[2] = { -32722, -17826 };
 
+const int32_t t_iwt3[3] = { 5, 9, 2 };
+const int16_t t_exp_iwt3[3] = { 6, 6, -3 };
+
+const int32_t t_iwt4[4] = { 5, 9, 2, 12 };
+const int16_t t_exp_iwt4[4] = { 7, 6, -2, 10 };
+
 const int32_t t_iwt5[5] = { -1, 2, -3, 4, -5 };
 const int16_t t_exp_iwt5[5] = { 0, 4, 0, 8, -2 };
 
@@ -141,6 +147,8 @@ const int16_t t_exp_iwt8[8] = { 0, 4, 2, 5, 1, 6, 3, 7 };
 /* negative input values are out of range for RAW12 */
 TEST_MATRIX([&t_fix_u16, &t_fix_i16, &t_fix_i16_in_i32, &t_fix_raw12], [t_iwt1], [t_exp_iwt1], [ARRAY_SIZE(t_exp_iwt1)])
 TEST_MATRIX([&t_fix_u16, &t_fix_i16, &t_fix_i16_in_i32],               [t_iwt2], [t_exp_iwt2], [ARRAY_SIZE(t_exp_iwt2)])
+TEST_MATRIX([&t_fix_u16, &t_fix_i16, &t_fix_i16_in_i32, &t_fix_raw12], [t_iwt3], [t_exp_iwt3], [ARRAY_SIZE(t_exp_iwt3)])
+TEST_MATRIX([&t_fix_u16, &t_fix_i16, &t_fix_i16_in_i32, &t_fix_raw12], [t_iwt4], [t_exp_iwt4], [ARRAY_SIZE(t_exp_iwt4)])
 TEST_MATRIX([&t_fix_u16, &t_fix_i16, &t_fix_i16_in_i32],               [t_iwt5], [t_exp_iwt5], [ARRAY_SIZE(t_exp_iwt5)])
 TEST_MATRIX([&t_fix_u16, &t_fix_i16, &t_fix_i16_in_i32, &t_fix_raw12], [t_iwt7], [t_exp_iwt7], [ARRAY_SIZE(t_exp_iwt7)])
 TEST_MATRIX([&t_fix_u16, &t_fix_i16, &t_fix_i16_in_i32],               [t_iwt8], [t_exp_iwt8], [ARRAY_SIZE(t_exp_iwt8)])
