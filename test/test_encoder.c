@@ -245,6 +245,21 @@ void test_golomb_zero_param10_encodes_highest_outlier_raw12(void)
 }
 
 
+void test_golomb_zero_reciprocal_at_large_group_boundary(void)
+{
+	/* Symbols 65535 and 65536 straddle the 17/18-bit boundary. With the
+	 * biased dividend, always rounding the reciprocal up puts both in
+	 * the 18-bit group for m = 46508. */
+	const uint32_t encoder_param = 46508;
+	const int32_t data[] = { INT16_MAX, INT16_MIN };
+	const uint8_t expected[] = { 0xA5, 0x29, 0xD2, 0x95, 0x00 };
+	const uint32_t expected_outlier = 763155;
+
+	run_encoder_test_16(CMP_ENCODER_GOLOMB_ZERO, encoder_param, 0, data, ARRAY_SIZE(data),
+			    expected, sizeof(expected), expected_outlier);
+}
+
+
 void test_golomb_zero_param_max_encodes_normal_values_16(void)
 {
 	/* with this encoder_param/g_par we can encode all values, no outlier encoding */

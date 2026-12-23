@@ -10,7 +10,6 @@
 #include <stdint.h>
 #include <string.h>
 
-#include "preprocess.h"
 #include "encoder.h"
 #include "../cmp.h"
 #include "../cmp_header.h"
@@ -64,10 +63,26 @@ uint32_t cmp_compress_bound(uint32_t src_size, enum cmp_type src_type)
 }
 
 
+/* Work buffer size in bytes that a preprocessing needs, or an error for an unknown type */
+static uint32_t get_work_buf_size(enum cmp_preprocessing type, uint32_t num_samples)
+{
+	switch (type) {
+	case CMP_PREPROCESS_NONE:
+	case CMP_PREPROCESS_DIFF:
+		return 0;
+	case CMP_PREPROCESS_IWT:
+		return num_samples * sizeof(int16_t);
+	case CMP_PREPROCESS_MODEL:
+		return model_buffer_size(num_samples);
+	default:
+		return CMP_ERROR(PARAMS_INVALID);
+	}
+}
+
+
 uint32_t cmp_cal_work_buf_size(const struct cmp_params *params, uint32_t src_size,
 			       enum cmp_type src_type)
 {
-	const struct preprocessing_method *preprocess;
 	uint32_t primary_work_buf_size, secondary_work_buf_size;
 	uint32_t num_samples;
 
@@ -77,22 +92,20 @@ uint32_t cmp_cal_work_buf_size(const struct cmp_params *params, uint32_t src_siz
 	if (params->primary_preprocessing == CMP_PREPROCESS_MODEL)
 		return CMP_ERROR(PARAMS_INVALID);
 
-	preprocess = preprocessing_get_method(params->primary_preprocessing);
-	if (preprocess == NULL)
-		return CMP_ERROR(PARAMS_INVALID);
-
 	num_samples = cal_num_samples_round_up(src_size, src_type);
 	if (cmp_is_error_int(num_samples))
 		return num_samples;
 	if (cal_packed_size(num_samples, src_type) > CMP_HDR_MAX_ORIGINAL_SIZE)
 		return CMP_ERROR(HDR_ORIGINAL_TOO_LARGE);
-	primary_work_buf_size = preprocess->get_work_buf_size(num_samples);
+	primary_work_buf_size = get_work_buf_size(params->primary_preprocessing, num_samples);
+	if (cmp_is_error_int(primary_work_buf_size))
+		return primary_work_buf_size;
 
 	if (params->secondary_iterations) {
-		preprocess = preprocessing_get_method(params->secondary_preprocessing);
-		if (preprocess == NULL)
-			return CMP_ERROR(PARAMS_INVALID);
-		secondary_work_buf_size = preprocess->get_work_buf_size(num_samples);
+		secondary_work_buf_size =
+			get_work_buf_size(params->secondary_preprocessing, num_samples);
+		if (cmp_is_error_int(secondary_work_buf_size))
+			return secondary_work_buf_size;
 	} else {
 		secondary_work_buf_size = 0;
 	}
@@ -163,47 +176,6 @@ uint32_t cmp_initialise(struct cmp_context *ctx, const struct cmp_params *params
 }
 
 
-/* fast shortcut for uncompressed data; assume model has sufficient size */
-static void write_uncompressed(struct bitstream_writer *bs, const struct sample_desc *src_desc,
-			       int16_t *model)
-{
-	uint32_t i;
-
-	switch (src_desc->dtype) {
-	case CMP_I16:
-	case CMP_U16:
-		bitstream_add_be16_array(bs, src_desc->data, src_desc->num_samples);
-		break;
-	case CMP_I16_IN_I32:
-		bitstream_add_be16_in_32_array(bs, src_desc->data, src_desc->num_samples);
-		break;
-	case CMP_RAW12:
-	default:
-		/*
-		 * For the CMP_RAW12 byte format, the packed size is the actual size
-		 * and does not depend on the platform. Copy it as a byte array.
-		 */
-		bitstream_add_bytes(bs, src_desc->data, get_packed_size(src_desc));
-		break;
-	}
-
-	if (model) {
-		switch (src_desc->dtype) {
-		case CMP_I16:
-		case CMP_U16:
-			memcpy(model, src_desc->data, get_packed_size(src_desc));
-			break;
-		case CMP_I16_IN_I32:
-		case CMP_RAW12:
-		default:
-			for (i = 0; i < src_desc->num_samples; i++)
-				model[i] = sample_read_i16(src_desc, i);
-			break;
-		}
-	}
-}
-
-
 static int state_is_needed(const struct cmp_params *params)
 {
 	return params->secondary_preprocessing == CMP_PREPROCESS_MODEL &&
@@ -215,16 +187,9 @@ static int state_is_needed(const struct cmp_params *params)
 static uint32_t compress_engine(struct cmp_context *ctx, void *dst, uint32_t dst_capacity,
 				const struct sample_desc *src_desc)
 {
-	uint32_t i, ret, n_values;
-	enum cmp_preprocessing selected_preprocessing;
-	enum cmp_encoder_type selected_encoder_type;
-	uint32_t selected_encoder_param;
-	uint32_t selected_outlier;
-	uint32_t n_bits;
+	uint32_t ret, work_buf_size_needed;
+	struct cmp_setup setup = { 0 };
 	struct bitstream_writer bs;
-	struct cmp_encoder enc;
-	const struct preprocessing_method *preprocess;
-	int16_t *model = NULL;
 	struct cmp_hdr hdr = { 0 };
 
 	if (ctx->sequence_number > ctx->params.secondary_iterations) {
@@ -235,50 +200,33 @@ static uint32_t compress_engine(struct cmp_context *ctx, void *dst, uint32_t dst
 	}
 
 	if (ctx->sequence_number == 0) {
-		selected_preprocessing = ctx->params.primary_preprocessing;
-		selected_encoder_type = ctx->params.primary_encoder_type;
-		selected_encoder_param = ctx->params.primary_encoder_param;
-		selected_outlier = ctx->params.primary_encoder_outlier;
-		ctx->state_num_samples = src_desc->num_samples;
-		ctx->state_dtype = get_state_sample_type(src_desc->dtype);
+		setup.preprocessing = ctx->params.primary_preprocessing;
+		setup.encoder_type = ctx->params.primary_encoder_type;
+		setup.encoder_param = ctx->params.primary_encoder_param;
+		setup.outlier = ctx->params.primary_encoder_outlier;
 	} else {
-		selected_preprocessing = ctx->params.secondary_preprocessing;
-		selected_encoder_type = ctx->params.secondary_encoder_type;
-		selected_encoder_param = ctx->params.secondary_encoder_param;
-		selected_outlier = ctx->params.secondary_encoder_outlier;
+		setup.preprocessing = ctx->params.secondary_preprocessing;
+		setup.encoder_type = ctx->params.secondary_encoder_type;
+		setup.encoder_param = ctx->params.secondary_encoder_param;
+		setup.outlier = ctx->params.secondary_encoder_outlier;
+	}
+	setup.model_rate = ctx->params.model_rate;
+
+	if (state_is_needed(&ctx->params)) {
 		/*
 		 * Preprocessing state requires the original input layout to
 		 * remain unchanged until the context is reset.
 		 */
-		if (state_is_needed(&ctx->params) &&
-		    (src_desc->num_samples != ctx->state_num_samples ||
-		     get_state_sample_type(src_desc->dtype) != ctx->state_dtype))
-			return CMP_ERROR(SRC_MISMATCH);
-	}
+		if (ctx->sequence_number != 0)
+			if (src_desc->num_samples != ctx->state_num_samples ||
+			    get_state_sample_type(src_desc->dtype) != ctx->state_dtype)
+				return CMP_ERROR(SRC_MISMATCH);
 
-	if (state_is_needed(&ctx->params)) {
 		if (ctx->work_buf_size < model_buffer_size(src_desc->num_samples))
 			return CMP_ERROR(WORK_BUF_TOO_SMALL);
-		model = ctx->work_buf;
 	}
 
 	ret = bitstream_writer_init(&bs, dst, dst_capacity);
-	if (cmp_is_error_int(ret))
-		return ret;
-
-	/*
-	 * Using UNCOMPRESSED with preprocessing is mainly useful for testing
-	 * the preprocessing. Write the int16_t preprocessing output as 16-bit
-	 * big endian values to keep the output format consistent (also for
-	 * RAW12 data).
-	 */
-	if (selected_preprocessing != CMP_PREPROCESS_NONE &&
-	    selected_encoder_type == CMP_ENCODER_UNCOMPRESSED)
-		n_bits = 16;
-	else
-		n_bits = preprocessing_get_output_bits(selected_preprocessing, src_desc->dtype);
-	ret = cmp_encoder_init(&enc, selected_encoder_type, selected_encoder_param,
-			       selected_outlier, n_bits);
 	if (cmp_is_error_int(ret))
 		return ret;
 
@@ -291,59 +239,30 @@ static uint32_t compress_engine(struct cmp_context *ctx, void *dst, uint32_t dst
 		hdr.checksum = 0;
 	hdr.identifier = ctx->identifier;
 	hdr.sequence_number = ctx->sequence_number;
-	hdr.preprocessing = selected_preprocessing;
-	hdr.encoder_type = selected_encoder_type;
+	hdr.preprocessing = setup.preprocessing;
+	hdr.encoder_type = setup.encoder_type;
 	hdr.original_dtype = src_desc->dtype;
-	if (selected_preprocessing == CMP_PREPROCESS_MODEL)
-		hdr.preprocess_param = ctx->params.model_rate;
+	if (setup.preprocessing == CMP_PREPROCESS_MODEL)
+		hdr.preprocess_param = setup.model_rate;
 	else
 		hdr.preprocess_param = ctx->params.secondary_iterations;
-	if (selected_encoder_type != CMP_ENCODER_UNCOMPRESSED) {
-		hdr.encoder_param = selected_encoder_param;
-		hdr.encoder_outlier = enc.outlier;
-	}
+	if (setup.encoder_type != CMP_ENCODER_UNCOMPRESSED)
+		hdr.encoder_param = setup.encoder_param;
 	ret = cmp_hdr_serialize(&bs, &hdr);
 	if (cmp_is_error_int(ret))
 		return ret;
 
-	if (selected_preprocessing == CMP_PREPROCESS_NONE &&
-	    selected_encoder_type == CMP_ENCODER_UNCOMPRESSED) {
-		write_uncompressed(&bs, src_desc, model);
-	} else {
-		uint32_t compress_bound = (uint32_t)min_u64(
-			UINT32_MAX, cmp_encoder_max_compressed_size(src_desc->num_samples));
+	/* After the header, which reports a too large source */
+	work_buf_size_needed = get_work_buf_size(setup.preprocessing, src_desc->num_samples);
+	if (cmp_is_error_int(work_buf_size_needed))
+		return work_buf_size_needed;
+	if (ctx->work_buf_size < work_buf_size_needed)
+		return CMP_ERROR(WORK_BUF_TOO_SMALL);
 
-		preprocess = preprocessing_get_method(selected_preprocessing);
-		if (preprocess == NULL)
-			return CMP_ERROR(PARAMS_INVALID);
-
-		n_values = preprocess->init(src_desc, ctx->work_buf, ctx->work_buf_size);
-		if (cmp_is_error_int(n_values))
-			return n_values;
-
-		for (i = 0; i < n_values; i++) {
-			int16_t const value = preprocess->process(i, src_desc, ctx->work_buf);
-
-			cmp_encoder_encode(&enc, value, &bs);
-			if (dst_capacity < compress_bound)
-				if (cmp_is_error_int(bitstream_error(&bs)))
-					break;
-
-			if (model) {
-				if (ctx->sequence_number == 0)
-					model[i] = sample_read_i16(src_desc, i);
-				else
-					model[i] = update_model(sample_read_i16(src_desc, i),
-								model[i],
-								(int)ctx->params.model_rate,
-								src_desc->dtype);
-			}
-		}
-	}
-
-	hdr.compressed_size = bitstream_flush(&bs);
+	hdr.compressed_size = cmp_encode(&setup, src_desc, ctx->work_buf, &bs);
 	if (cmp_is_error_int(hdr.compressed_size))
 		return hdr.compressed_size;
+	hdr.encoder_outlier = setup.outlier; /* The encoder may adjust the outlier. */
 
 	/*
 	 * Now that we have the final compressed size, rewind the bitstream and
@@ -356,39 +275,46 @@ static uint32_t compress_engine(struct cmp_context *ctx, void *dst, uint32_t dst
 	if (cmp_is_error_int(ret))
 		return ret;
 
+	/* A successful first compression sets up the state of a model sequence. */
+	if (state_is_needed(&ctx->params) && ctx->sequence_number == 0) {
+		model_init(ctx->work_buf, src_desc);
+		ctx->state_num_samples = src_desc->num_samples;
+		ctx->state_dtype = get_state_sample_type(src_desc->dtype);
+	}
 	ctx->sequence_number++;
 	return hdr.compressed_size;
 }
 
 
-/* Implements uncompressed fallback. */
-static uint32_t cmp_compress_generic(struct cmp_context *ctx, void *dst, uint32_t dst_capacity,
-				     const struct sample_desc *src_desc)
+/* Compress the source, falling back to uncompressed output if enabled. */
+static uint32_t compress_with_fallback(struct cmp_context *ctx, void *dst, uint32_t dst_capacity,
+				       const void *src, uint32_t src_size, enum cmp_type src_type)
 {
-	uint32_t uncompressed_size = CMP_HDR_SIZE + get_packed_size(src_desc);
+	struct sample_desc src_desc;
 	enum cmp_preprocessing saved_preprocessing;
 	enum cmp_encoder_type saved_encoder_type;
+	uint32_t uncompressed_size;
 	uint32_t ret;
 
-	if (ctx == NULL)
-		return CMP_ERROR(GENERIC);
-
-	if (ctx->magic != CMP_MAGIC)
-		return CMP_ERROR(CONTEXT_INVALID);
+	ret = sample_read_src_init(&src_desc, src, src_size, src_type);
+	if (cmp_is_error_int(ret))
+		return ret;
 
 	if (cmp_is_error_int(dst_capacity))
 		return CMP_ERROR(GENERIC);
 
+	uncompressed_size = CMP_HDR_SIZE + get_packed_size(&src_desc);
+
 	/* Skip fallback if disabled or output buffer too small for uncompressed */
 	if (!ctx->params.uncompressed_fallback_enabled || dst_capacity < uncompressed_size)
-		return compress_engine(ctx, dst, dst_capacity, src_desc);
+		return compress_engine(ctx, dst, dst_capacity, &src_desc);
 
 	/*
 	 * Try compression with restricted buffer size. If data doesn't compress
 	 * well enough to fit in uncompressed_size bytes, we'll get a buffer
 	 * overflow error and fall back to uncompressed storage.
 	 */
-	ret = compress_engine(ctx, dst, uncompressed_size, src_desc);
+	ret = compress_engine(ctx, dst, uncompressed_size, &src_desc);
 	if (cmp_get_error_code(ret) != CMP_ERR_DST_TOO_SMALL)
 		return ret;
 
@@ -405,7 +331,7 @@ static uint32_t cmp_compress_generic(struct cmp_context *ctx, void *dst, uint32_
 	ctx->params.primary_preprocessing = CMP_PREPROCESS_NONE;
 	ctx->params.primary_encoder_type = CMP_ENCODER_UNCOMPRESSED;
 
-	ret = compress_engine(ctx, dst, uncompressed_size, src_desc);
+	ret = compress_engine(ctx, dst, uncompressed_size, &src_desc);
 
 	ctx->params.primary_preprocessing = saved_preprocessing;
 	ctx->params.primary_encoder_type = saved_encoder_type;
@@ -413,59 +339,51 @@ static uint32_t cmp_compress_generic(struct cmp_context *ctx, void *dst, uint32_
 }
 
 
+static uint32_t cmp_compress_generic(struct cmp_context *ctx, void *dst, uint32_t dst_capacity,
+				     const void *src, uint32_t src_size, enum cmp_type src_type)
+{
+	uint32_t ret;
+
+	if (ctx == NULL)
+		return CMP_ERROR(GENERIC);
+
+	if (ctx->magic != CMP_MAGIC)
+		return CMP_ERROR(CONTEXT_INVALID);
+
+	ret = compress_with_fallback(ctx, dst, dst_capacity, src, src_size, src_type);
+	/* A failed attempt may have partially updated the model. */
+	if (cmp_is_error_int(ret))
+		(void)cmp_reset(ctx);
+
+	return ret;
+}
+
+
 uint32_t cmp_compress_u16(struct cmp_context *ctx, void *dst, uint32_t dst_capacity,
 			  const uint16_t *src, uint32_t src_size)
 {
-	uint32_t error;
-	struct sample_desc src_desc;
-
-	error = sample_read_src_init(&src_desc, src, src_size, CMP_U16);
-	if (cmp_is_error(error))
-		return error;
-
-	return cmp_compress_generic(ctx, dst, dst_capacity, &src_desc);
+	return cmp_compress_generic(ctx, dst, dst_capacity, src, src_size, CMP_U16);
 }
 
 
 uint32_t cmp_compress_i16(struct cmp_context *ctx, void *dst, uint32_t dst_capacity,
 			  const int16_t *src, uint32_t src_size)
 {
-	uint32_t error;
-	struct sample_desc src_desc;
-
-	error = sample_read_src_init(&src_desc, src, src_size, CMP_I16);
-	if (cmp_is_error(error))
-		return error;
-
-	return cmp_compress_generic(ctx, dst, dst_capacity, &src_desc);
+	return cmp_compress_generic(ctx, dst, dst_capacity, src, src_size, CMP_I16);
 }
 
 
 uint32_t cmp_compress_i16_in_i32(struct cmp_context *ctx, void *dst, uint32_t dst_capacity,
 				 const int32_t *src, uint32_t src_size)
 {
-	uint32_t error;
-	struct sample_desc src_desc;
-
-	error = sample_read_src_init(&src_desc, src, src_size, CMP_I16_IN_I32);
-	if (cmp_is_error(error))
-		return error;
-
-	return cmp_compress_generic(ctx, dst, dst_capacity, &src_desc);
+	return cmp_compress_generic(ctx, dst, dst_capacity, src, src_size, CMP_I16_IN_I32);
 }
 
 
 uint32_t cmp_compress_raw12(struct cmp_context *ctx, void *dst, uint32_t dst_capacity,
 			    const uint8_t *src, uint32_t src_size)
 {
-	uint32_t error;
-	struct sample_desc src_desc;
-
-	error = sample_read_src_init(&src_desc, src, src_size, CMP_RAW12);
-	if (cmp_is_error(error))
-		return error;
-
-	return cmp_compress_generic(ctx, dst, dst_capacity, &src_desc);
+	return cmp_compress_generic(ctx, dst, dst_capacity, src, src_size, CMP_RAW12);
 }
 
 

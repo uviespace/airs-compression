@@ -47,6 +47,8 @@
 #  define SPARC_VOLATILE_GCC
 #endif
 
+enum { BITSTREAM_CACHE_BITS = 32 };
+
 /**
  * @brief This structure maintains the state of the bitstream writer
  *
@@ -54,7 +56,7 @@
  *	Always use the provided API functions to interact with the structure.
  */
 struct bitstream_writer {
-	uint64_t cache;       /**< Local bit cache  */
+	uint32_t cache;       /**< Local bit cache */
 	unsigned int bit_cap; /**< Bit capacity left in the cache */
 	uint8_t *start;       /**< Beginning of bitstream */
 	uint8_t *ptr;         /**< Current write position */
@@ -67,7 +69,8 @@ struct bitstream_writer {
  * @brief Initialise a bitstream writer
  *
  * @param bs	pointer to an already allocated bitstream_writer structure
- * @param dst	start address of the bitstream buffer; has to be 8-byte aligned
+ * @param dst	start address of the bitstream buffer; has to be
+ *		CMP_DST_ALIGNMENT-byte aligned
  * @param size	capacity of the bitstream buffer in bytes
  *
  * @returns an error code, which can be checked using cmp_is_error()
@@ -86,7 +89,7 @@ static __inline uint32_t bitstream_writer_init(struct bitstream_writer *bs, void
 		return bs->error = CMP_ERROR(DST_UNALIGNED);
 
 	bs->cache = 0;
-	bs->bit_cap = 64;
+	bs->bit_cap = BITSTREAM_CACHE_BITS;
 	bs->start = dst;
 	bs->ptr = dst;
 	bs->end = (uint8_t *)dst + size;
@@ -172,6 +175,41 @@ static __inline uint32_t bitstream_error(const struct bitstream_writer *bs)
 
 
 /**
+ * @brief Adds up to 32 bits to the bitstream without any check
+ *
+ * The caller must first check with bitstream_can_add_unchecked() that there
+ * is room for the bits. One check can cover several calls.
+ *
+ * @param bs		pointer to an initialised bitstream_writer structure
+ * @param value		bits to add; all bits above nb_bits must be zero
+ * @param nb_bits	number of bits to add; must be 1 to 32
+ */
+
+static __inline void bitstream_add_bits32_unchecked(struct bitstream_writer *bs, uint32_t value,
+						    unsigned int nb_bits)
+{
+	unsigned int over;
+	uint32_t word;
+
+	/* Fast path: bits fit in current cache */
+	if (nb_bits < bs->bit_cap) {
+		bs->bit_cap -= nb_bits;
+		bs->cache |= value << bs->bit_cap;
+		return;
+	}
+
+	/* Slow path: complete and store the cache word, keep the bits that do not fit */
+	over = nb_bits - bs->bit_cap;
+	word = bs->cache | (value >> over);
+	put_be32_aligned(bs->ptr, word);
+	bs->ptr += sizeof(bs->cache);
+	bs->bit_cap = BITSTREAM_CACHE_BITS - over;
+	/* bit_cap may be 32 (nothing left over): shift in two steps to avoid UB */
+	bs->cache = (value << 1) << (bs->bit_cap - 1);
+}
+
+
+/**
  * @brief Adds up to 32 bits to the bitstream
  *
  * @note This function writes bits into an internal cache, which is only flushed to
@@ -184,7 +222,7 @@ static __inline uint32_t bitstream_error(const struct bitstream_writer *bs)
  *
  * @param bs		pointer to an initialised bitstream_writer structure
  * @param value		bits to write to the bitstream; must be "clean", meaning
- *			all high bits above nbBits are 0
+ *			all high bits above nb_bits are 0
  * @param nb_bits	number of bits to write from value; must be <= 32
  */
 
@@ -203,25 +241,45 @@ static __inline void bitstream_add_bits32(struct bitstream_writer *bs, uint32_t 
 		return;
 	}
 
-	/* Fast path: bits fit in current cache */
-	if (nb_bits < bs->bit_cap) {
-		bs->cache = (bs->cache << nb_bits) | value;
-		bs->bit_cap -= nb_bits;
+	/* This avoids a shift by 32 when the cache is empty. */
+	if (nb_bits == 0)
+		return;
+
+	/* Do we need to store the cache AND have enough room for it? */
+	if (nb_bits >= bs->bit_cap && bs->end - bs->ptr < (ptrdiff_t)sizeof(bs->cache)) {
+		bs->error = CMP_ERROR(DST_TOO_SMALL);
 		return;
 	}
 
-	/* Slow path: need to flush cache */
-	if (bs->end - bs->ptr >= 8) {
-		bs->cache <<= bs->bit_cap;
-		bs->cache |= value >> (nb_bits - bs->bit_cap);
-		put_be64_aligned(bs->ptr, bs->cache);
+	bitstream_add_bits32_unchecked(bs, value, nb_bits);
+}
 
-		bs->ptr += 8;
-		bs->cache = value;
-		bs->bit_cap += 64 - nb_bits;
-	} else {
-		bs->error = CMP_ERROR(DST_TOO_SMALL);
-	}
+
+/**
+ * @brief Checks that up to max_bits bits can be added without checks
+ *
+ * After a successful check, the bits can be added with
+ * bitstream_add_bits32_unchecked(). For speed, the check does not look at
+ * the pending bits and may refuse bits that would still fit.
+ *
+ * @param bs		pointer to an initialised bitstream_writer structure
+ * @param max_bits	upper bound of the bits to add
+ *
+ * @returns non-zero if the bits fit and no error is pending
+ */
+
+static __inline int bitstream_can_add_unchecked(const struct bitstream_writer *bs,
+						uint32_t max_bits)
+{
+	/* Bytes needed, assuming the cache is filled up with 31 bits. */
+	size_t const needed_bytes =
+		div_round_up_u32(max_bits, BITSTREAM_CACHE_BITS) * sizeof(bs->cache);
+	size_t const free_bytes = (size_t)(bs->end - bs->ptr);
+
+	if (cmp_is_error_int(bs->error))
+		return 0;
+
+	return free_bytes >= needed_bytes;
 }
 
 
@@ -243,7 +301,7 @@ static __inline void bitstream_add_bits32(struct bitstream_writer *bs, uint32_t 
 static __inline void bitstream_add_bytes(struct bitstream_writer *bs, const uint8_t *src8,
 					 uint32_t nb_bytes)
 {
-	uint32_t i, l8;
+	uint32_t i, bulk;
 	size_t remaining, cached_bytes;
 
 	if (cmp_is_error_int(bitstream_error(bs)))
@@ -260,21 +318,21 @@ static __inline void bitstream_add_bytes(struct bitstream_writer *bs, const uint
 	}
 
 	remaining = (size_t)(bs->end - bs->ptr);
-	cached_bytes =
-		sizeof(bs->cache) - (bs->bit_cap / 8); /* bit_cap is always a multiple of 8  */
+	/* bit_cap is always a multiple of 8 */
+	cached_bytes = sizeof(bs->cache) - (bs->bit_cap / 8);
 	if (cached_bytes > remaining || nb_bytes > remaining - cached_bytes) {
 		bs->error = CMP_ERROR(DST_TOO_SMALL);
 		return;
 	}
 
-	for (i = 0; i < nb_bytes && bs->bit_cap != 64; i++)
+	for (i = 0; i < nb_bytes && bs->bit_cap != BITSTREAM_CACHE_BITS; i++)
 		bitstream_add_bits32(bs, src8[i], 8);
 
-	/* Assume bitstream is flushed when bs->bit_cap == 64 is hit */
-	l8 = (nb_bytes - i) & ~7U;
-	memcpy(bs->ptr, &src8[i], l8);
-	i += l8;
-	bs->ptr += l8;
+	/* Copy full cache words only. Keep the cursor aligned for subsequent writes. */
+	bulk = (nb_bytes - i) & ~(uint32_t)(sizeof(bs->cache) - 1);
+	memcpy(bs->ptr, &src8[i], bulk);
+	i += bulk;
+	bs->ptr += bulk;
 
 	for (; i < nb_bytes; i++)
 		bitstream_add_bits32(bs, src8[i], 8);
@@ -284,8 +342,8 @@ static __inline void bitstream_add_bytes(struct bitstream_writer *bs, const uint
 /**
  * @brief Write an array of 16-bit values as big-endian to the bitstream
  *
- * @note This function only works after previous bit writes ended on a 64-bit
- *	 boundary; call bitstream_flush() first if needed
+ * @note The cache must be empty: all earlier writes must add up to a multiple
+ *	 of 32 bits.
  * @note This function uses sticky error handling. Once an error occurs, subsequent
  *	 calls are ignored. Possible error conditions can be tested with
  *	 bitstream_error() or bitstream_flush().
@@ -304,7 +362,7 @@ static __inline void bitstream_add_be16_array(struct bitstream_writer *bs, const
 	if (cmp_is_error_int(bitstream_error(bs)))
 		return;
 
-	if (bs->bit_cap != 64) {
+	if (bs->bit_cap != BITSTREAM_CACHE_BITS) {
 		bs->error = CMP_ERROR(INT_BITSTREAM);
 		return;
 	}
@@ -322,6 +380,15 @@ static __inline void bitstream_add_be16_array(struct bitstream_writer *bs, const
 	if (nb_samples > (size_t)(bs->end - bs->ptr) / sizeof(int16_t)) {
 		bs->error = CMP_ERROR(DST_TOO_SMALL);
 		return;
+	}
+
+	/* The 64-bit stores below need an 8-byte aligned cursor. */
+	if (!is_aligned(bs->ptr, sizeof(uint64_t)) && nb_samples >= 2) {
+		uint32_t const word = (uint32_t)(uint16_t)src16[0] << 16 | (uint16_t)src16[1];
+
+		bitstream_add_bits32(bs, word, 32);
+		src16 += 2;
+		nb_samples -= 2;
 	}
 
 	/*
@@ -426,8 +493,8 @@ static __inline void bitstream_add_be16_array(struct bitstream_writer *bs, const
  * Extracts the lower 16 bits from each 32-bit value and writes them in big-endian
  * byte order
  *
- * @note This function only works after previous bit writes ended on a 64-bit
- *	 boundary; call bitstream_flush() first if needed
+ * @note The cache must be empty: all earlier writes must add up to a multiple
+ *	 of 32 bits.
  * @note This function uses sticky error handling. Once an error occurs, subsequent
  *	 calls are ignored. Possible error conditions can be tested with
  *	 bitstream_error() or bitstream_flush().
@@ -447,7 +514,7 @@ static __inline void bitstream_add_be16_in_32_array(struct bitstream_writer *bs,
 	if (cmp_is_error_int(bitstream_error(bs)))
 		return;
 
-	if (bs->bit_cap != 64) {
+	if (bs->bit_cap != BITSTREAM_CACHE_BITS) {
 		bs->error = CMP_ERROR(INT_BITSTREAM);
 		return;
 	}
@@ -465,6 +532,16 @@ static __inline void bitstream_add_be16_in_32_array(struct bitstream_writer *bs,
 	if (nb_samples > (size_t)(bs->end - bs->ptr) / sizeof(int16_t)) {
 		bs->error = CMP_ERROR(DST_TOO_SMALL);
 		return;
+	}
+
+	/* The 64-bit stores below need an 8-byte aligned cursor. */
+	if (!is_aligned(bs->ptr, sizeof(uint64_t)) && nb_samples >= 2) {
+		uint32_t const word = (uint32_t)(uint16_t)src16_in_32[0] << 16 |
+				      (uint16_t)src16_in_32[1];
+
+		bitstream_add_bits32(bs, word, 32);
+		src16_in_32 += 2;
+		nb_samples -= 2;
 	}
 
 	/*
@@ -571,14 +648,14 @@ static __inline uint32_t bitstream_flush(struct bitstream_writer *bs)
 		return bitstream_error(bs);
 
 	cursor = bs->ptr;
-	bytes = div_round_up_u32(64 - bs->bit_cap, 8);
+	bytes = div_round_up_u32(BITSTREAM_CACHE_BITS - bs->bit_cap, 8);
 	if (bytes) {
-		uint64_t tmp = bs->cache << bs->bit_cap;
+		uint32_t tmp = bs->cache;
 
 		while (bytes--) {
 			if (cursor >= bs->end)
 				return bs->error = CMP_ERROR(DST_TOO_SMALL);
-			*cursor++ = (uint8_t)(tmp >> (64 - 8));
+			*cursor++ = (uint8_t)(tmp >> (BITSTREAM_CACHE_BITS - 8));
 			tmp <<= 8;
 		}
 	}
@@ -601,7 +678,8 @@ static __inline uint32_t bitstream_size(const struct bitstream_writer *bs)
 	if (cmp_is_error_int(bitstream_error(bs)))
 		return bitstream_error(bs);
 
-	return (uint32_t)(bs->ptr - bs->start) + div_round_up_u32(64 - (uint32_t)bs->bit_cap, 8);
+	return (uint32_t)(bs->ptr - bs->start) +
+	       div_round_up_u32(BITSTREAM_CACHE_BITS - bs->bit_cap, 8);
 }
 
 

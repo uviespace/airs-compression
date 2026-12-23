@@ -110,6 +110,10 @@ These parameters are ignored by `CMP_ENCODER_UNCOMPRESSED`.
 The valid range is [1, 65535]. Smaller values are suitable for data clustered
 close to zero, larger values are suitable for a broader distribution.
 
+Powers of two (Rice codes) take a faster encoding path, as the quotient and
+remainder become a shift and a mask. If a power of two compresses about as well
+as the best parameter, prefer it.
+
 ### Outlier Threshold
 
 The outlier threshold is applied after signed values are mapped to unsigned
@@ -146,7 +150,8 @@ All compression passes in a sequence use the same identifier. The sequence
 number starts at zero and increments for each secondary pass. After the
 configured number of secondary passes, the next compression pass starts a new
 sequence and uses the primary configuration. `cmp_reset()` also starts a new
-sequence.
+sequence. A failed compression pass resets the context, so the next pass also
+starts a new sequence.
 
 Only [MODEL preprocessing](@ref design_preprocessing_model) depends on preceding
 compression-pass data. Other secondary configurations follow the same schedule

@@ -240,7 +240,8 @@ uint32_t cmp_cal_work_buf_size(const struct cmp_params *params, uint32_t src_siz
  *
  * @warning The caller is responsible for managing the memory of the working
  *	buffer. It must remain valid for the entire lifetime of the context, as
- *	the library only stores a pointer to it.
+ *	the library only stores a pointer to it. It must not overlap the source
+ *	data.
  *
  * @returns an error code, which can be checked using cmp_is_error()
  * @ingroup context
@@ -256,13 +257,15 @@ uint32_t cmp_initialise(struct cmp_context *ctx, const struct cmp_params *params
  */
 
 /** Required alignment for compression destination buffers */
-#define CMP_DST_ALIGNMENT sizeof(uint64_t)
+#define CMP_DST_ALIGNMENT sizeof(uint32_t)
 
 
 /**
  * @brief Compresses a signed 16-bit data buffer
  *
  * You can use this function repeatedly to compress more data of the same size.
+ * If compression fails, the context is reset. The next compression starts a
+ * new sequence with the primary settings.
  *
  * @param ctx		pointer to a compression context; must have been
  *			initialised once with cmp_initialise()

@@ -171,7 +171,8 @@ static int simple_compression(void)
 
 	/*
 	 * Allocate destination buffer for the compressed output
-	 * NOTE: The destination buffer (dst) must be 8-byte aligned.
+	 * NOTE: The destination buffer (dst) must be CMP_DST_ALIGNMENT-byte aligned.
+	 * malloc() returns suitably aligned memory.
 	 */
 
 	dst = malloc(dst_capacity);
@@ -270,10 +271,11 @@ static int simple_compression(void)
 
 	/*
 	 * Step 7: Reset Compression Context
-	 * Reset clears the internal predictive model, allowing you to start
-	 * fresh with new data. Use this when compressing independent data sets
-	 * or when you want to ensure the model doesn't carry over patterns
-	 * from previous data, e.g. at the start of a new acquisition series.
+	 * Reset starts a new sequence: the next compression uses the primary
+	 * parameters and the previous model is discarded. Use this when
+	 * compressing independent data sets, e.g. at the start of a new
+	 * acquisition series. A failed compression resets the context
+	 * automatically.
 	 */
 
 	return_value = cmp_reset(&ctx);

@@ -69,8 +69,9 @@ see [`CMP_VERSION_NUMBER`](@ref CMP_VERSION_NUMBER)
 
 **Sequence handling:** A primary pass has Sequence Number zero. Secondary
 passes increment it while retaining the same Identifier. A context reset,
-completed sequence, or uncompressed fallback assigns a new Identifier and
-starts again at zero.
+completed sequence, or uncompressed fallback assigns a new Identifier and starts
+again at zero. A failed compression pass produces no valid output and resets the
+context, so the next pass starts a new sequence.
 
 **Preprocess Param:** For `CMP_PREPROCESS_MODEL`, this field contains
 [`model_rate`](@ref cmp_params::model_rate). For all other methods, it contains

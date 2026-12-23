@@ -178,7 +178,7 @@ uint32_t cmp_hdr_checksum_int(const struct sample_desc *desc)
 	 */
 	(void)XXH32_reset(&state, CHECKSUM_SEED);
 	for (i = 0; i < desc->num_samples; i++) {
-		uint16_t value = (uint16_t)sample_read_i16(desc, i);
+		uint16_t value = sample_read_u16(desc, i);
 
 		if (XXH_CPU_LITTLE_ENDIAN)
 			value = __builtin_bswap16(value);

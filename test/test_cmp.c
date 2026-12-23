@@ -439,15 +439,44 @@ void test_compression_detects_unaligned_dst(const struct t_fixture *fix)
 	struct test_src src =
 		make_test_src(a, fix->dtype, dummy_samples, ARRAY_SIZE(dummy_samples));
 	struct cmp_context ctx_uncompressed = create_uncompressed_context();
-	uint32_t const dst_cap = (uint32_t)CMP_UNCOMPRESSED_BOUND(src.packed_size) + 4;
+	uint32_t const dst_cap = (uint32_t)CMP_UNCOMPRESSED_BOUND(src.packed_size) + 2;
 	uint8_t *dst = arena_alloc(a, (ptrdiff_t)dst_cap, 1, CMP_DST_ALIGNMENT);
-	uint8_t *dst_wrong_aligned = dst + 4;
-	uint32_t dst_wrong_aligned_size = dst_cap - 4;
+	uint8_t *dst_wrong_aligned = dst + 2;
+	uint32_t dst_wrong_aligned_size = dst_cap - 2;
 
 	uint32_t const cmp_size = fix->compress(&ctx_uncompressed, dst_wrong_aligned,
 						dst_wrong_aligned_size, src.data, src.size);
 
 	TEST_ASSERT_EQUAL_CMP_ERROR(CMP_ERR_DST_UNALIGNED, cmp_size);
+}
+
+
+TEST_MATRIX([&t_fix_u16, &t_fix_i16, &t_fix_i16_in_i32, &t_fix_raw12])
+void test_compression_to_4_byte_aligned_dst(const struct t_fixture *fix)
+{
+	/*
+	 * Enough samples for the 64-bit stores after the first word. The -2 checks
+	 * that the sign of the second sample does not spill into the first one.
+	 */
+	static const int32_t samples[37] = { 1,  -2, 3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13,
+					     14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
+					     27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37 };
+	struct arena *a = clear_test_arena();
+	struct test_src src = make_test_src(a, fix->dtype, samples, ARRAY_SIZE(samples));
+	uint32_t const dst_cap = (uint32_t)CMP_UNCOMPRESSED_BOUND(src.packed_size);
+	uint8_t *dst8 = arena_alloc(a, (ptrdiff_t)dst_cap, 1, 8);
+	/* 4-byte but not 8-byte aligned */
+	uint8_t *dst4 = (uint8_t *)arena_alloc(a, (ptrdiff_t)dst_cap + 4, 1, 8) + 4;
+	struct cmp_context ctx = create_uncompressed_context();
+	uint32_t size8, size4;
+
+	size8 = fix->compress(&ctx, dst8, dst_cap, src.data, src.size);
+	size4 = fix->compress(&ctx, dst4, dst_cap, src.data, src.size);
+
+	TEST_ASSERT_CMP_SUCCESS(size8);
+	TEST_ASSERT_EQUAL_UINT32(size8, size4);
+	TEST_ASSERT_EQUAL_HEX8_ARRAY(cmp_hdr_get_cmp_data(dst8), cmp_hdr_get_cmp_data(dst4),
+				     size8 - CMP_HDR_SIZE);
 }
 
 
@@ -505,6 +534,23 @@ void test_compression_detects_too_small_work_buffer(const struct t_fixture *fix)
 
 	TEST_ASSERT_CMP_FAILURE(dst_size);
 	TEST_ASSERT_EQUAL_CMP_ERROR(CMP_ERR_WORK_BUF_TOO_SMALL, dst_size);
+}
+
+
+void test_iwt_reports_too_large_source_before_too_small_work_buffer(void)
+{
+	/* The size is checked before the first sample is read. */
+	const uint16_t src[1] = { 0 };
+	uint32_t work_buf[1]; /* too small */
+	DST_ALIGNED_U8 dst[CMP_HDR_SIZE];
+	struct cmp_params params = { 0 };
+	struct cmp_context ctx;
+
+	params.primary_preprocessing = CMP_PREPROCESS_IWT;
+	TEST_ASSERT_CMP_SUCCESS(cmp_initialise(&ctx, &params, work_buf, sizeof(work_buf)));
+
+	TEST_ASSERT_EQUAL_CMP_ERROR(CMP_ERR_HDR_ORIGINAL_TOO_LARGE,
+				    cmp_compress_u16(&ctx, dst, sizeof(dst), src, 1UL << 24));
 }
 
 
@@ -736,6 +782,47 @@ void test_secondary_compression_fallback_for_incompressible_data(const struct t_
 	expected_hdr.original_dtype = fix->dtype;
 	expected_hdr.preprocess_param = 3;
 	TEST_ASSERT_CMP_HDR(dst, fallback_size, expected_hdr);
+}
+
+
+TEST_MATRIX([&t_fix_u16, &t_fix_i16, &t_fix_i16_in_i32, &t_fix_raw12])
+void test_failed_model_compression_starts_new_sequence(const struct t_fixture *fix)
+{
+	static const int32_t samples[] = { 0, 0, 0, 0 };
+	struct arena *a = clear_test_arena();
+	struct test_src src = make_test_src(a, fix->dtype, samples, ARRAY_SIZE(samples));
+	uint32_t const dst_cap = (uint32_t)CMP_UNCOMPRESSED_BOUND(src.packed_size);
+	uint32_t const truncated_dst_cap = CMP_HDR_SIZE + 4;
+	uint8_t *dst = arena_alloc(a, (ptrdiff_t)dst_cap, 1, CMP_DST_ALIGNMENT);
+	uint16_t work_buf[ARRAY_SIZE(samples)];
+	struct cmp_context ctx;
+	struct cmp_hdr primary_hdr, hdr;
+	struct cmp_hdr expected_hdr = { 0 };
+	uint32_t dst_size;
+	struct cmp_params params = { 0 };
+
+	params.secondary_iterations = 3;
+	params.secondary_preprocessing = CMP_PREPROCESS_MODEL;
+	params.uncompressed_fallback_enabled = 0;
+	TEST_ASSERT_CMP_SUCCESS(cmp_initialise(&ctx, &params, work_buf, sizeof(work_buf)));
+	dst_size = fix->compress(&ctx, dst, dst_cap, src.data, src.size);
+	TEST_ASSERT_CMP_SUCCESS(dst_size);
+	TEST_ASSERT_CMP_SUCCESS(cmp_hdr_deserialize(dst, dst_size, &primary_hdr));
+	dst_size = fix->compress(&ctx, dst, truncated_dst_cap, src.data, src.size);
+	TEST_ASSERT_EQUAL_CMP_ERROR(CMP_ERR_DST_TOO_SMALL, dst_size);
+
+	dst_size = fix->compress(&ctx, dst, dst_cap, src.data, src.size);
+
+	TEST_ASSERT_CMP_SUCCESS(dst_size);
+	TEST_ASSERT_EQUAL(CMP_UNCOMPRESSED_BOUND(src.packed_size), dst_size);
+	TEST_ASSERT_EACH_EQUAL_HEX8(0, cmp_hdr_get_cmp_data(dst), src.packed_size);
+	expected_hdr.compressed_size = dst_size;
+	expected_hdr.original_size = src.packed_size;
+	expected_hdr.original_dtype = fix->dtype;
+	expected_hdr.preprocess_param = params.secondary_iterations;
+	TEST_ASSERT_CMP_HDR(dst, dst_size, expected_hdr);
+	TEST_ASSERT_CMP_SUCCESS(cmp_hdr_deserialize(dst, dst_size, &hdr));
+	TEST_ASSERT_NOT_EQUAL_HEX32(primary_hdr.identifier, hdr.identifier);
 }
 
 

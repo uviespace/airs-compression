@@ -136,6 +136,51 @@
 
 
 /**
+ * @brief Forces a function to be inlined
+ *
+ * The compiler's inlining heuristics stop at a size limit. Use it where a
+ * loop is specialised by inlining. Other compilers get a plain inline hint.
+ */
+
+#if defined(__GNUC__) || defined(__clang__)
+#  define ALWAYS_INLINE __inline __attribute__((__always_inline__))
+#elif defined(_MSC_VER)
+#  define ALWAYS_INLINE __forceinline
+#else
+#  define ALWAYS_INLINE __inline
+#endif
+
+
+/**
+ * @brief Keeps a function out of line
+ */
+
+#if defined(__GNUC__) || defined(__clang__)
+#  define NOINLINE __attribute__((__noinline__))
+#elif defined(_MSC_VER)
+#  define NOINLINE __declspec(noinline)
+#else
+#  define NOINLINE
+#endif
+
+
+/**
+ * @brief Tells the compiler that a condition is usually true
+ *
+ * The compiler can then lay out the code so that the expected case falls
+ * through. Other compilers evaluate the condition unchanged.
+ */
+
+#ifndef likely
+#  if defined(__GNUC__) || defined(__clang__)
+#    define likely(x) __builtin_expect(!!(x), 1)
+#  else
+#    define likely(x) (x)
+#  endif
+#endif
+
+
+/**
  * @brief Fall-through case statement annotations
  */
 

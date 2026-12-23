@@ -217,16 +217,52 @@ static __inline ptrdiff_t align_down_offset(uintptr_t address, ptrdiff_t align)
 }
 
 
+/**
+ * @brief Sign-extend the low n_bits of a value to 32 bits
+ *
+ * @param value		value to sign-extend
+ * @param n_bits	width including the sign bit, in [0, 32]
+ * @returns the sign-extended value, or the unchanged value if n_bits is 0
+ * @see https://graphics.stanford.edu/~seander/bithacks.html#VariableSignExtend
+ */
+static __inline int32_t sign_extend(int32_t value, unsigned int n_bits)
+{
+	compile_time_assert((-1 >> 1) == -1, Arithmetic_shift_need);
+	unsigned int const extend_bits = (bitsizeof(value) - n_bits) & (bitsizeof(value) - 1);
+
+	return (int32_t)((uint32_t)value << extend_bits) >> extend_bits;
+}
+
+
 /** @brief Returns floor(log2(x)) or UINT_MAX if x = 0 */
 static __inline unsigned int ilog2(uint32_t x)
 {
-	compile_time_assert(sizeof(unsigned int) >= sizeof(uint32_t),
-			    _expect_unsigned_int_to_be_at_least_32_bit);
+	unsigned int n = 0;
 
 	if (x == 0)
 		return UINT_MAX;
 
-	return bitsizeof(x) - 1 - (unsigned int)__builtin_clz(x);
+	/*
+	 * Halve the range in every step. SPARC V8 has no instruction to count leading
+	 * zeros, so __builtin_clz() would call a slower library function.
+	 */
+	if (x >> 16) {
+		x >>= 16;
+		n += 16;
+	}
+	if (x >> 8) {
+		x >>= 8;
+		n += 8;
+	}
+	if (x >> 4) {
+		x >>= 4;
+		n += 4;
+	}
+	if (x >> 2) {
+		x >>= 2;
+		n += 2;
+	}
+	return n + (x >> 1);
 }
 
 #endif /*  BITHACKS_H */
